@@ -326,7 +326,16 @@ export class MonitorCoordinator {
       const trafficKey = account.accessKeyId;
       if (!trafficByKey.has(trafficKey)) trafficByKey.set(trafficKey, queryTraffic(account));
       try {
-        results.push(await runAccount(account, this.env, state, nowSeconds, trafficByKey.get(trafficKey)));
+        const result = await runAccount(account, this.env, state, nowSeconds, trafficByKey.get(trafficKey));
+        results.push(result);
+        console.log(JSON.stringify({
+          event: "monitor_check",
+          instanceId: account.instanceId,
+          status: result.status,
+          trafficGb: result.trafficGb,
+          trafficLimitGb: account.trafficLimit,
+          action: result.action,
+        }));
       } catch (error) {
         const record = instanceState(state, account.instanceId);
         record.checkFailures = Number(record.checkFailures || 0) + 1;
