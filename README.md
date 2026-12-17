@@ -59,7 +59,7 @@
 ### 2️⃣ 阿里云 RAM 权限设置
 为了安全起见，**强烈建议不要使用主账号**。请前往阿里云 RAM 访问控制台创建子用户并授予系统权限：
 - 🇨🇳 **国内版 RAM 权限设置入口**：👉 [点击进入阿里云国内站 RAM 控制台](https://ram.console.aliyun.com/users)
-- 🌐 **国际版 RAM 权限设置入口**：�� [点击进入阿里云国际站 RAM 控制台](https://ram.console.alibabacloud.com/users)
+- 🌐 **国际版 RAM 权限设置入口**：[打开阿里云国际站 RAM 控制台](https://ram.console.alibabacloud.com/users)
 
 需要授予的安全权限：
 - `AliyunECSFullAccess`（含开关机与查询权限）
