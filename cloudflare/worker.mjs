@@ -174,17 +174,94 @@ async function changeInstanceState(account, action) {
   });
 }
 
-async function sendTelegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+async function sendTelegramToChat(env, chatId, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
   const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
+    body: JSON.stringify({ chat_id: chatId, text }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result?.ok) throw new Error(`Telegram send failed (HTTP ${response.status})`);
   return true;
+}
+
+async function sendTelegram(env, text) {
+  return sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, text);
+}
+
+function constantTimeEqual(left, right) {
+  const encoder = new TextEncoder();
+  const a = encoder.encode(String(left));
+  const b = encoder.encode(String(right));
+  if (a.length !== b.length) return false;
+  let difference = 0;
+  for (let index = 0; index < a.length; index += 1) difference |= a[index] ^ b[index];
+  return difference === 0;
+}
+
+function telegramAdmins(env) {
+  try {
+    const admins = JSON.parse(env.TELEGRAM_ADMIN_IDS || "[]");
+    return Array.isArray(admins) ? new Set(admins.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+async function handleTelegramWebhook(request, env) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+    return new Response("Telegram webhook is not configured", { status: 503 });
+  }
+  const suppliedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+  if (!constantTimeEqual(suppliedSecret, env.TELEGRAM_WEBHOOK_SECRET)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+
+  let update;
+  try {
+    update = await request.json();
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+  const message = update?.message;
+  if (!message?.chat?.id || typeof message.text !== "string") return new Response("ok");
+
+  const chatId = String(message.chat.id);
+  const userId = String(message.from?.id || "");
+  const command = message.text.trim().split(/\s+/, 1)[0].split("@", 1)[0].toLowerCase();
+  const admins = telegramAdmins(env);
+  let reply;
+
+  if (command === "/start" || command === "/help" || command === "/menu") {
+    reply = "阿里云监控机器人已在线。当前 Cloudflare 版本为只读 dry-run，不会开机或关机。可用命令：/start、/help、/list。";
+  } else if (command === "/list") {
+    if (!admins.has(userId)) {
+      reply = "无权限：此命令仅限配置的管理员使用。";
+    } else {
+      try {
+        const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+        const visible = accounts.map((account) => {
+          const name = account.name || account.instanceId;
+          return `- ${name} (${account.region})${account.paused || account.disabled ? "，已暂停" : ""}`;
+        });
+        reply = visible.length ? `监控实例：\n${visible.join("\n")}` : "没有配置监控实例。";
+      } catch {
+        reply = "监控配置尚未就绪，请稍后再试。";
+      }
+    }
+  } else {
+    return new Response("ok");
+  }
+
+  try {
+    await sendTelegramToChat(env, chatId, reply);
+    return new Response("ok");
+  } catch (error) {
+    console.error("Telegram webhook reply failed:", error instanceof Error ? error.message : "unknown error");
+    return new Response("Telegram reply failed", { status: 500 });
+  }
 }
 
 function instanceState(state, instanceId) {
@@ -372,7 +449,11 @@ export default {
     );
   },
 
-  async fetch() {
-    return new Response("Scheduled monitor worker", { status: 404 });
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/telegram" && request.method === "POST") {
+      return handleTelegramWebhook(request, env);
+    }
+    return new Response("Not found", { status: 404 });
   },
 };

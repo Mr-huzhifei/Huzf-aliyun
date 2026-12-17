@@ -9,7 +9,7 @@ This is an independent scheduled monitor. It does not replace or change the Pyth
 - The traffic query uses current UTC month bounds. Confirm the API accepts this range and whether its reporting window/units match the old monitor's threshold semantics.
 - Each account entry includes AK/SK in the `ALIYUN_ACCOUNTS` secret. Use a dedicated RAM user and rotated credentials; never commit credentials or put them in this folder.
 - Durable Object storage serializes monitor runs and stores cooldown/failure state. A state storage migration or deleting the Durable Object can reset cooldown history.
-- This worker is not the Telegram bot. Existing Python Bot stays separate and is not deployed here.
+- Telegram inbound commands use a webhook at `/telegram`. Only `/start`, `/help`, `/menu`, and admin-only `/list` are supported; this worker does not implement ECS control commands. Register the Telegram webhook with a secret token and configure `TELEGRAM_ADMIN_IDS` for `/list`.
 
 ## Install and test locally
 
@@ -50,13 +50,15 @@ In `cloudflare/`, set secrets interactively so values are not saved in shell his
 npx wrangler secret put ALIYUN_ACCOUNTS
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler secret put TELEGRAM_ADMIN_IDS
 ```
 
-Wrangler prompts for each value. Telegram secrets are optional; without both, monitoring still runs but notifications are skipped.
+Wrangler prompts for each value. Telegram secrets are optional; without alert token/chat ID, alerts are skipped. For inbound Bot replies, also set `TELEGRAM_WEBHOOK_SECRET` to a random 32+ character value and `TELEGRAM_ADMIN_IDS` to a JSON array of Telegram numeric user IDs, for example `[8671181467]`.
 
 ## Deploy
 
-The Worker name has been bootstrapped in Cloudflare using `wrangler.bootstrap.toml`, which has **no Cron Trigger and no configured secrets**. The deployed shell only returns 404 to HTTP requests; it does not query Aliyun or control ECS.
+The Worker name was initially bootstrapped using `wrangler.bootstrap.toml`. The active deployment uses `wrangler.toml`, runs the monitor Cron every five minutes, and handles Telegram webhook commands. ECS actions remain disabled by the account configuration.
 
 After rotated RAM credentials are stored as secrets, deploy the scheduled monitor from this directory:
 
@@ -65,6 +67,18 @@ npx wrangler deploy
 ```
 
 This uses `wrangler.toml`; its Cron Trigger `*/5 * * * *` runs in UTC. The Durable Object is configured to serialize runs and persist state. Do not deploy the scheduled configuration until `ALIYUN_ACCOUNTS` is configured.
+
+After deployment, register the Telegram webhook. Keep the secret token in PowerShell memory; do not paste it into chat or command history. Use a random 32+ character `TELEGRAM_WEBHOOK_SECRET` as the `secret_token`:
+
+```powershell
+$token = Read-Host "Bot API token"
+$secret = Read-Host "Webhook secret"
+$body = @{ url = "https://huzf-aliyun-monitor.<account-subdomain>.workers.dev/telegram"; secret_token = $secret; allowed_updates = @("message") } | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebhook" -ContentType "application/json" -Body $body
+Remove-Variable token, secret, body
+```
+
+Use the exact `workers.dev` hostname shown by Wrangler after deployment. Verify with `getWebhookInfo`. `/start`, `/help`, `/menu` reply that the bot is in read-only mode; `/list` replies only to user IDs listed in `TELEGRAM_ADMIN_IDS`.
 
 ## Enable ECS actions (opt-in, after validation only)
 

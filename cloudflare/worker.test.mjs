@@ -151,6 +151,62 @@ test("explicitly confirmed action flags call StopInstance only after threshold i
   }
 });
 
+test("Telegram webhook validates its secret and replies to start commands", async () => {
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url: String(url), body: JSON.parse(init.body) });
+    return Response.json({ ok: true, result: { message_id: 1 } });
+  };
+  const env = { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_WEBHOOK_SECRET: "test-hook-secret", TELEGRAM_ADMIN_IDS: "[]" };
+  const update = { update_id: 1, message: { chat: { id: 555 }, from: { id: 555 }, text: "/start" } };
+  try {
+    const forbidden = await worker.fetch(new Request("https://worker.test/telegram", { method: "POST", body: JSON.stringify(update) }), env);
+    assert.equal(forbidden.status, 403);
+    assert.equal(sent.length, 0);
+
+    const response = await worker.fetch(new Request("https://worker.test/telegram", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+      body: JSON.stringify(update),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.chat_id, "555");
+    assert.match(sent[0].body.text, /不会开机或关机/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Telegram list command is restricted to configured admin user IDs", async () => {
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({ ok: true });
+  };
+  const env = {
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_WEBHOOK_SECRET: "test-hook-secret",
+    TELEGRAM_ADMIN_IDS: "[\"1001\"]",
+    ALIYUN_ACCOUNTS: JSON.stringify([account]),
+  };
+  const createRequest = (userId) => new Request("https://worker.test/telegram", {
+    method: "POST",
+    headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+    body: JSON.stringify({ update_id: userId, message: { chat: { id: userId }, from: { id: userId }, text: "/list" } }),
+  });
+  try {
+    assert.equal((await worker.fetch(createRequest(2002), env)).status, 200);
+    assert.match(sent[0].text, /无权限/);
+    assert.equal((await worker.fetch(createRequest(1001), env)).status, 200);
+    assert.match(sent[1].text, /test-instance/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("scheduled handler delegates work to the Durable Object", async () => {
   let called = false;
   const env = { MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: async () => { called = true; return new Response("ok"); } }) } };
