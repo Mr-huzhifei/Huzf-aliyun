@@ -1,0 +1,15 @@
+name = "huzf-aliyun-monitor"
+main = "worker.mjs"
+compatibility_date = "2026-12-17"
+workers_dev = true
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "MONITOR_COORDINATOR"
+class_name = "MonitorCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MonitorCoordinator"]

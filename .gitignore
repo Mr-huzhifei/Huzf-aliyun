@@ -1,3 +1,7 @@
+# Node dependencies and Wrangler local state
+node_modules/
+.wrangler/
+
 # Python 虚拟环境
 venv/
 .venv/

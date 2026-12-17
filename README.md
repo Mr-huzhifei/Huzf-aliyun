@@ -128,6 +128,20 @@ bash ./install.sh
 
 > 提示：国内站（CNY 结算）账号的扣费预警阈值默认按 1 USD ≈ 7.0 CNY 折算，如需自定义汇率，可在 `config.json` 对应实例配置中添加 `"usd_cny_rate": 7.2` 字段。
 
+### ☁️ Cloudflare Worker 无服务器监控（独立版本）
+
+`cloudflare/` 是独立的 Cloudflare Workers 版本，不替换服务器上的 Python 监控、日报或 Telegram Bot。它使用 Cron Trigger 每 5 分钟运行，Durable Object 保存巡检状态；默认是 **dry-run**，只查询并告警，不会开关 ECS。
+
+```bash
+cd cloudflare
+npm install
+npm test
+npx wrangler login
+npx wrangler deploy
+```
+
+部署前请阅读 [`cloudflare/README.md`](cloudflare/README.md)，并使用 `wrangler secret put` 配置轮换后的 RAM AK/SK。只有同时满足账号级 `enableActions=true`、`trafficScopeConfirmed=true` 和 Worker 变量 `ENABLE_ECS_ACTIONS=true` 时才会提交 ECS 关机；自动开机还必须额外设置 `enableStartActions=true`。在确认 CDT 流量接口返回范围和单位前，不要开启任何动作。
+
 ---
 
 ## 🤖 Telegram 控制机器人（可选）

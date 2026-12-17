@@ -1,0 +1,74 @@
+# Cloudflare Workers monitor (separate from the server version)
+
+This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The default configuration is **dry-run**: it queries traffic and ECS status, emits a log and (if configured) a Telegram alert, but does not start or stop ECS instances.
+
+## Important safety and API scope
+
+- `ListCdtInternetTraffic` returns CDT usage for the supplied time range. This implementation currently sums the returned `TrafficDetails` and uses that value against each account entry's `trafficLimit`. Confirm the API's aggregation scope and units against the [official API reference](https://help.aliyun.com/zh/cdt/developer-reference/api-cdt-2021-08-13-listcdtinternettraffic) and a read-only test before enabling any ECS actions. The code intentionally requires both `enableActions: true` and `trafficScopeConfirmed: true` for an account, plus the global `ENABLE_ECS_ACTIONS=true` switch.
+- Keep those action flags off until you verify which traffic dimension the API returns, set an account-appropriate threshold, grant narrowly scoped RAM permissions, and test on a non-production instance.
+- The traffic query uses current UTC month bounds. Confirm the API accepts this range and whether its reporting window/units match the old monitor's threshold semantics.
+- Each account entry includes AK/SK in the `ALIYUN_ACCOUNTS` secret. Use a dedicated RAM user and rotated credentials; never commit credentials or put them in this folder.
+- Durable Object storage serializes monitor runs and stores cooldown/failure state. A state storage migration or deleting the Durable Object can reset cooldown history.
+- This worker is not the Telegram bot. Existing Python Bot stays separate and is not deployed here.
+
+## Install and test locally
+
+Requires Node.js 22.19+ (current Wrangler 4 requirement).
+
+```sh
+cd cloudflare
+npm install
+npm test
+npx wrangler login
+```
+
+## Configure secrets
+
+Create a JSON array with one object per monitored ECS target. Supply the JSON directly to the interactive Wrangler prompt; do not save real keys in a file or commit a real config. Example shape (placeholders only):
+
+```json
+[
+  {
+    "name": "my-ecs",
+    "accessKeyId": "ROTATED_RAM_ACCESS_KEY_ID",
+    "accessKeySecret": "ROTATED_RAM_ACCESS_KEY_SECRET",
+    "region": "cn-hangzhou",
+    "instanceId": "i-example",
+    "resourceGroupId": "optional-resource-group-id",
+    "trafficLimit": 180,
+    "paused": false,
+    "enableActions": false,
+    "enableStartActions": false,
+    "trafficScopeConfirmed": false
+  }
+]
+```
+
+In `cloudflare/`, set secrets interactively so values are not saved in shell history:
+
+```sh
+npx wrangler secret put ALIYUN_ACCOUNTS
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_CHAT_ID
+```
+
+Wrangler prompts for each value. Telegram secrets are optional; without both, monitoring still runs but notifications are skipped.
+
+## Deploy
+
+```sh
+npx wrangler deploy
+```
+
+The Cron Trigger `*/5 * * * *` runs in UTC. The Durable Object is configured in `wrangler.toml` to serialize runs and persist state.
+
+## Enable ECS actions (opt-in, after validation only)
+
+1. Verify the CDT API response, time window, units, and whether traffic is account-wide or dimension-filtered.
+2. Set `trafficScopeConfirmed` to `true` only for entries where the threshold is correct for the returned measurement.
+3. Set `enableActions` to `true` only for the specific target that may be automatically stopped. At most one target per AccessKeyId is allowed because traffic may be account-wide.
+4. Leave `enableStartActions` false unless you separately want automatic boot after traffic falls below the threshold.
+5. Set the global Worker variable `ENABLE_ECS_ACTIONS` to the literal string `true` in Cloudflare Workers settings. Leave it unset/false for dry-run.
+6. Re-run local tests and verify with a low-risk instance before relying on it for cost protection.
+
+With `enableActions`, `trafficScopeConfirmed`, and the global switch enabled, a running instance over the threshold may be stopped. Automatic start is a separate opt-in and also requires `enableStartActions: true`; leave it false to avoid automatic boot.

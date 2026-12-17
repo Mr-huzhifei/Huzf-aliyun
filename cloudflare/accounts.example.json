@@ -1,0 +1,15 @@
+[
+  {
+    "name": "my-ecs",
+    "accessKeyId": "ROTATED_RAM_ACCESS_KEY_ID",
+    "accessKeySecret": "ROTATED_RAM_ACCESS_KEY_SECRET",
+    "region": "cn-hangzhou",
+    "instanceId": "i-example",
+    "resourceGroupId": "optional-resource-group-id",
+    "trafficLimit": 180,
+    "paused": false,
+    "enableActions": false,
+    "enableStartActions": false,
+    "trafficScopeConfirmed": false
+  }
+]
