@@ -130,7 +130,7 @@ bash ./install.sh
 
 ### ☁️ Cloudflare Worker 无服务器监控（独立版本）
 
-`cloudflare/` 是独立的 Cloudflare Workers 版本，不替换服务器上的 Python 监控、日报或 Telegram Bot。它使用 Cron Trigger 每 5 分钟运行，Durable Object 保存巡检状态；默认是 **dry-run**，只查询并告警，不会开关 ECS。
+`cloudflare/` 是独立的 Cloudflare Workers 版本，不替换服务器上的 Python 监控、日报或 Bot。它使用 Cron Trigger 每 5 分钟运行，Durable Object 保存巡检状态；ECS 开关机动作保持关闭。Telegram 支持 `/list`、`/status <实例名或ID>` 查看实时状态、规格、IP 和 CDT 本月用量；流量标注为该 AccessKey 汇总值，不声称是单实例流量。
 
 ```bash
 cd cloudflare

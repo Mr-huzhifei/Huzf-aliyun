@@ -9,7 +9,7 @@ This is an independent scheduled monitor. It does not replace or change the Pyth
 - The traffic query uses current UTC month bounds. Confirm the API accepts this range and whether its reporting window/units match the old monitor's threshold semantics.
 - Each account entry includes AK/SK in the `ALIYUN_ACCOUNTS` secret. Use a dedicated RAM user and rotated credentials; never commit credentials or put them in this folder.
 - Durable Object storage serializes monitor runs and stores cooldown/failure state. A state storage migration or deleting the Durable Object can reset cooldown history.
-- Telegram inbound commands use a webhook at `/telegram`. Only `/start`, `/help`, `/menu`, and admin-only `/list` are supported; this worker does not implement ECS control commands. Register the Telegram webhook with a secret token and configure `TELEGRAM_ADMIN_IDS` for `/list`.
+- Telegram inbound commands use a webhook at `/telegram`. `/start`, `/help`, and `/menu` provide help; admin-only `/list` and `/status <instance name or ID>` query live ECS status, spec, public IP, and CDT current-month traffic. Traffic is labeled as AccessKey-level aggregate. This worker does not implement ECS control commands. Register the Telegram webhook with a secret token and configure `TELEGRAM_ADMIN_IDS` for info commands.
 
 ## Install and test locally
 

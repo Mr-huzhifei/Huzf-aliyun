@@ -19,6 +19,20 @@ const account = {
   trafficLimit: 10,
 };
 
+function mockAlibabaFetch(actionLog = []) {
+  return async (url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    actionLog.push(action);
+    if (action === "ListCdtInternetTraffic") {
+      return Response.json({ TrafficDetails: [{ Traffic: String(2.25 * 1024 ** 3) }] });
+    }
+    if (action === "DescribeInstances") {
+      return Response.json({ Instances: { Instance: [{ Status: "Running", Cpu: 2, Memory: 4096, PublicIpAddress: { IpAddress: ["203.0.113.9"] } }] } });
+    }
+    throw new Error(`Unexpected action ${action} at ${url}`);
+  };
+}
+
 test("canonical query sorts keys and RFC3986-encodes values", () => {
   assert.equal(canonicalQuery({ z: "a b", a: "!*()'" }), "a=%21%2A%28%29%27&z=a%20b");
 });
@@ -173,18 +187,21 @@ test("Telegram webhook validates its secret and replies to start commands", asyn
     assert.equal(response.status, 200);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].body.chat_id, "555");
-    assert.match(sent[0].body.text, /不会开机或关机/);
+    assert.match(sent[0].body.text, /ECS 开关机操作当前关闭/);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test("Telegram list command is restricted to configured admin user IDs", async () => {
+test("Telegram list command is restricted to admins and returns live instance information", async () => {
   const originalFetch = globalThis.fetch;
   const sent = [];
-  globalThis.fetch = async (_url, init) => {
-    sent.push(JSON.parse(init.body));
-    return Response.json({ ok: true });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.telegram.org")) {
+      sent.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
+    return mockAlibabaFetch()(url, init);
   };
   const env = {
     TELEGRAM_BOT_TOKEN: "test-token",
@@ -192,16 +209,23 @@ test("Telegram list command is restricted to configured admin user IDs", async (
     TELEGRAM_ADMIN_IDS: "[\"1001\"]",
     ALIYUN_ACCOUNTS: JSON.stringify([account]),
   };
-  const createRequest = (userId) => new Request("https://worker.test/telegram", {
+  const createRequest = (userId, text = "/list") => new Request("https://worker.test/telegram", {
     method: "POST",
     headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
-    body: JSON.stringify({ update_id: userId, message: { chat: { id: userId }, from: { id: userId }, text: "/list" } }),
+    body: JSON.stringify({ update_id: userId, message: { chat: { id: userId }, from: { id: userId }, text } }),
   });
   try {
     assert.equal((await worker.fetch(createRequest(2002), env)).status, 200);
     assert.match(sent[0].text, /无权限/);
     assert.equal((await worker.fetch(createRequest(1001), env)).status, 200);
     assert.match(sent[1].text, /test-instance/);
+    assert.match(sent[1].text, /Running/);
+    assert.match(sent[1].text, /2\.25 GB/);
+    assert.match(sent[1].text, /10\.00 GB/);
+
+    assert.equal((await worker.fetch(createRequest(1001, "/status i-test123"), env)).status, 200);
+    assert.match(sent[2].text, /公网 IP: 203\.0\.113\.9/);
+    assert.match(sent[2].text, /2C4G/);
   } finally {
     globalThis.fetch = originalFetch;
   }

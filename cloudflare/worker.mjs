@@ -142,7 +142,7 @@ async function queryTraffic(account) {
   return trafficBytesFromResponse(data) / (1024 ** 3);
 }
 
-async function queryInstanceStatus(account) {
+async function queryInstanceInfo(account) {
   const endpoint = `https://ecs.${encodeURIComponent(account.region)}.aliyuncs.com/`;
   const parameters = {
     InstanceIds: JSON.stringify([account.instanceId]),
@@ -159,7 +159,23 @@ async function queryInstanceStatus(account) {
   });
   const instances = data?.Instances?.Instance;
   if (!Array.isArray(instances) || instances.length === 0) return null;
-  return instances[0]?.Status ?? null;
+  const instance = instances[0];
+  const publicIpList = instance?.PublicIpAddress?.IpAddress;
+  const eip = instance?.EipAddress?.IpAddress;
+  const publicIp = eip || (Array.isArray(publicIpList) ? publicIpList[0] : "") || "无公网 IP";
+  const memoryMb = Number(instance?.Memory || 0);
+  const memoryGb = memoryMb > 0 ? memoryMb / 1024 : 0;
+  const memoryText = Number.isInteger(memoryGb) ? String(memoryGb) : memoryGb.toFixed(1);
+  return {
+    status: instance?.Status ?? "Unknown",
+    publicIp,
+    spec: `${Number(instance?.Cpu || 0)}C${memoryText}G`,
+  };
+}
+
+async function queryInstanceStatus(account) {
+  const info = await queryInstanceInfo(account);
+  return info?.status ?? null;
 }
 
 async function changeInstanceState(account, action) {
@@ -210,6 +226,38 @@ function telegramAdmins(env) {
   }
 }
 
+function formatInstanceStatus(account, instanceInfo, trafficGb) {
+  const name = account.name || account.instanceId;
+  const paused = account.paused || account.disabled ? "\n监控: 已暂停" : "";
+  return [
+    `实例: ${name}`,
+    `ID: ${account.instanceId}`,
+    `区域: ${account.region}`,
+    `状态: ${instanceInfo.status}`,
+    `规格: ${instanceInfo.spec}`,
+    `公网 IP: ${instanceInfo.publicIp}`,
+    `CDT 本月流量（该 AK 汇总）: ${trafficGb.toFixed(2)} GB`,
+    `配置阈值: ${Number(account.trafficLimit).toFixed(2)} GB`,
+    `动作模式: ${account.enableActions === true && account.trafficScopeConfirmed === true && account.enableStartActions === true ? "已单独启用开关机" : "只监控，不开关机"}`,
+  ].join("\n") + paused;
+}
+
+async function getAccountStatusText(selectedAccounts) {
+  const trafficByKey = new Map();
+  for (const account of selectedAccounts) {
+    if (!trafficByKey.has(account.accessKeyId)) trafficByKey.set(account.accessKeyId, queryTraffic(account));
+  }
+  const rows = await Promise.all(selectedAccounts.map(async (account) => {
+    const [instanceInfo, trafficGb] = await Promise.all([
+      queryInstanceInfo(account),
+      trafficByKey.get(account.accessKeyId),
+    ]);
+    if (!instanceInfo) throw new Error(`Instance not found: ${account.instanceId}`);
+    return formatInstanceStatus(account, instanceInfo, trafficGb);
+  }));
+  return rows.join("\n\n");
+}
+
 async function handleTelegramWebhook(request, env) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
     return new Response("Telegram webhook is not configured", { status: 503 });
@@ -230,25 +278,31 @@ async function handleTelegramWebhook(request, env) {
 
   const chatId = String(message.chat.id);
   const userId = String(message.from?.id || "");
-  const command = message.text.trim().split(/\s+/, 1)[0].split("@", 1)[0].toLowerCase();
+  const parts = message.text.trim().split(/\s+/);
+  const command = parts[0].split("@", 1)[0].toLowerCase();
   const admins = telegramAdmins(env);
   let reply;
 
   if (command === "/start" || command === "/help" || command === "/menu") {
-    reply = "阿里云监控机器人已在线。当前 Cloudflare 版本为只读 dry-run，不会开机或关机。可用命令：/start、/help、/list。";
-  } else if (command === "/list") {
+    reply = "阿里云监控机器人已在线。支持查询：/list（全部实例）、/status <实例名或ID>。流量显示为该 AK 的 CDT 本月汇总。ECS 开关机操作当前关闭。";
+  } else if (command === "/list" || command === "/status") {
     if (!admins.has(userId)) {
       reply = "无权限：此命令仅限配置的管理员使用。";
     } else {
       try {
         const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
-        const visible = accounts.map((account) => {
-          const name = account.name || account.instanceId;
-          return `- ${name} (${account.region})${account.paused || account.disabled ? "，已暂停" : ""}`;
-        });
-        reply = visible.length ? `监控实例：\n${visible.join("\n")}` : "没有配置监控实例。";
-      } catch {
-        reply = "监控配置尚未就绪，请稍后再试。";
+        const requested = parts.slice(1).join(" ").trim();
+        const selected = command === "/status"
+          ? accounts.filter((account) => account.instanceId === requested || account.name === requested)
+          : accounts;
+        if (command === "/status" && !selected.length) {
+          reply = "未找到实例。用法：/status <实例名或ID>";
+        } else {
+          reply = await getAccountStatusText(selected);
+        }
+      } catch (error) {
+        console.error("Telegram status query failed:", error instanceof Error ? error.message : "unknown error");
+        reply = "查询失败，请检查 RAM 的 ECS/CDT 读取权限，稍后重试。";
       }
     }
   } else {
