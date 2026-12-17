@@ -3,8 +3,11 @@ main = "worker.mjs"
 compatibility_date = "2026-12-17"
 workers_dev = true
 
+[vars]
+ENABLE_ECS_ACTIONS = "true"
+
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [[durable_objects.bindings]]
 name = "MONITOR_COORDINATOR"

@@ -10,6 +10,7 @@
     "paused": false,
     "enableActions": false,
     "enableStartActions": false,
+    "enableControlActions": false,
     "trafficScopeConfirmed": false
   }
 ]

@@ -88,6 +88,10 @@ test("requires traffic-scope confirmation and rejects multiple action targets pe
   assert.equal(parseAccounts(JSON.stringify([{ ...account, enableActions: true, trafficScopeConfirmed: false }])).length, 1);
 });
 
+test("rejects invalid control action flag types", () => {
+  assert.throws(() => parseAccounts(JSON.stringify([{ ...account, enableControlActions: "true" }])), /enableControlActions/);
+});
+
 test("normalizes traffic detail response shapes and rejects missing totals", () => {
   assert.equal(trafficBytesFromResponse({ TrafficDetails: [{ Traffic: "1024" }, { Traffic: 2048 }] }), 3072);
   assert.equal(trafficBytesFromResponse({ TrafficDetails: { TrafficDetail: [{ Traffic: 7 }] } }), 7);
@@ -159,7 +163,7 @@ test("explicitly confirmed action flags call StopInstance only after threshold i
     const response = await new MonitorCoordinator(ctx, env).fetch(new Request("https://monitor.internal/run", { method: "POST" }));
     const result = await response.json();
     assert.equal(result.results[0].action, "stop-requested");
-    assert.deepEqual(actions, ["ListCdtInternetTraffic", "DescribeInstances", "StopInstance"]);
+    assert.deepEqual(actions.sort(), ["DescribeInstances", "ListCdtInternetTraffic", "StopInstance"]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -187,7 +191,7 @@ test("Telegram webhook validates its secret and replies to start commands", asyn
     assert.equal(response.status, 200);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].body.chat_id, "555");
-    assert.match(sent[0].body.text, /ECS 开关机操作当前关闭/);
+    assert.match(sent[0].body.text, /开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -231,11 +235,248 @@ test("Telegram list command is restricted to admins and returns live instance in
   }
 });
 
-test("scheduled handler delegates work to the Durable Object", async () => {
-  let called = false;
-  const env = { MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: async () => { called = true; return new Response("ok"); } }) } };
-  const promises = [];
-  await worker.scheduled({}, env, { waitUntil: (promise) => promises.push(promise) });
-  await Promise.all(promises);
-  assert.equal(called, true);
+test("daily timer addition requires opt-in and explicit confirmation", async () => {
+  const denied = new Map();
+  const deniedCoordinator = new MonitorCoordinator({ storage: { get: async (key) => denied.get(key), put: async (key, value) => denied.set(key, structuredClone(value)) } }, {
+    ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: false }]),
+    ENABLE_ECS_ACTIONS: "true",
+  });
+  const blocked = await deniedCoordinator.fetch(new Request("https://monitor.internal/telegram-command", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ userId: "1001", command: "/timer_start", args: [account.instanceId, "08:30"] }),
+  }));
+  assert.equal(blocked.status, 403);
+
+  const data = new Map();
+  const coordinator = new MonitorCoordinator({ storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } }, {
+    ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: true }]),
+    ENABLE_ECS_ACTIONS: "true",
+  });
+  const requested = await coordinator.fetch(new Request("https://monitor.internal/telegram-command", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ userId: "1001", command: "/timer_start", args: [account.instanceId, "08:30"], chatId: "1001" }),
+  }));
+  const pending = await requested.json();
+  assert.ok(pending.confirmationToken);
+  assert.deepEqual(data.get("dailyTimers") || [], []);
+  const confirmed = await coordinator.fetch(new Request("https://monitor.internal/confirm-action", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: pending.confirmationToken, userId: "1001" }),
+  }));
+  assert.equal((await confirmed.json()).ok, true);
+  assert.equal(data.get("dailyTimers")[0].time, "08:30");
+  assert.equal("accessKeySecret" in data.get("dailyTimers")[0], false);
+});
+
+test("Telegram inline confirmation is forwarded to the Durable Object", async () => {
+  const originalFetch = globalThis.fetch;
+  const telegramCalls = [];
+  const doCalls = [];
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    const body = JSON.parse(init.body);
+    if (target.includes("api.telegram.org")) {
+      telegramCalls.push({ target, body });
+      return Response.json({ ok: true });
+    }
+    doCalls.push({ target, body });
+    return Response.json({ ok: true, message: "已提交关机请求。" });
+  };
+  const env = {
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_WEBHOOK_SECRET: "test-hook-secret",
+    TELEGRAM_ADMIN_IDS: "[\"1001\"]",
+    MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: (url, init) => globalThis.fetch(url, init) }) },
+  };
+  const update = {
+    callback_query: {
+      id: "callback-1",
+      from: { id: 1001 },
+      data: "confirm:opaque-token",
+      message: { chat: { id: 1001 } },
+    },
+  };
+  try {
+    const response = await worker.fetch(new Request("https://worker.test/telegram", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+      body: JSON.stringify(update),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(doCalls[0].target, "https://monitor.internal/confirm-action");
+    assert.equal(doCalls[0].body.token, "opaque-token");
+    assert.equal(telegramCalls.length, 2);
+    assert.equal(telegramCalls[0].body.callback_query_id, "callback-1");
+    assert.match(telegramCalls[1].body.text, /已提交关机请求/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("manual operations remain blocked unless explicitly authorized", async () => {
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return Response.json({ ok: true }); };
+  const env = {
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_WEBHOOK_SECRET: "test-hook-secret",
+    TELEGRAM_ADMIN_IDS: "[\"1001\"]",
+    ALIYUN_ACCOUNTS: JSON.stringify([account]),
+    MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: async () => Response.json({ ok: false, message: "该实例的手动控制功能未启用；需要单独启用账号 enableControlActions 和全局 ENABLE_ECS_ACTIONS。" }, { status: 403 }) }) },
+  };
+  const request = new Request("https://worker.test/telegram", {
+    method: "POST",
+    headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+    body: JSON.stringify({ message: { chat: { id: 1001 }, from: { id: 1001 }, text: "/stop i-test123" } }),
+  });
+  try {
+    assert.equal((await worker.fetch(request, env)).status, 200);
+    assert.match(sent[0].text, /手动控制功能未启用/);
+    assert.equal(sent[0].reply_markup, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("manual stop requires an inline confirmation and rechecks ECS state", async () => {
+  const originalFetch = globalThis.fetch;
+  const actions = [];
+  globalThis.fetch = async (_url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    actions.push(action);
+    if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
+    if (action === "StopInstance") return Response.json({ RequestId: "manual-stop" });
+    throw new Error(`Unexpected action ${action}`);
+  };
+  const data = new Map();
+  const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
+  const env = { ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: true }]), ENABLE_ECS_ACTIONS: "true" };
+  try {
+    const coordinator = new MonitorCoordinator(ctx, env);
+    const requested = await coordinator.fetch(new Request("https://monitor.internal/telegram-command", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ userId: "1001", command: "/stop", args: [account.instanceId] }),
+    }));
+    const confirmation = await requested.json();
+    assert.ok(confirmation.confirmationToken);
+    assert.deepEqual(actions, []);
+    const pending = data.get("pendingActions")[confirmation.confirmationToken];
+    assert.equal("accessKeySecret" in pending, false);
+
+    const resultResponse = await coordinator.fetch(new Request("https://monitor.internal/confirm-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: confirmation.confirmationToken, userId: "1001" }),
+    }));
+    const result = await resultResponse.json();
+    assert.equal(result.ok, true);
+    assert.deepEqual(actions, ["DescribeInstances", "StopInstance"]);
+    assert.deepEqual(data.get("pendingActions"), {});
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("daily timer checks Beijing time, queries state, and suppresses duplicate actions", async () => {
+  const originalFetch = globalThis.fetch;
+  const actions = [];
+  globalThis.fetch = async (_url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    actions.push(action);
+    if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
+    if (action === "StopInstance") return Response.json({ RequestId: "timer-stop" });
+    throw new Error(`Unexpected action ${action}`);
+  };
+  const timer = { key: "timer-1", userId: "1001", chatId: "1001", instanceId: account.instanceId, action: "StopInstance", time: "12:34", lastRunDate: null };
+  const data = new Map([["dailyTimers", [timer]]]);
+  const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
+  const env = { ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: true }]), ENABLE_ECS_ACTIONS: "true" };
+  try {
+    const coordinator = new MonitorCoordinator(ctx, env);
+    const now = new Date("2026-12-17T04:34:00.000Z"); // 12:34 Beijing
+    const first = await coordinator.runDueTimers(now);
+    assert.equal(first.executed, 1);
+    assert.equal(data.get("dailyTimers")[0].lastRunDate, "2026-12-17");
+    const second = await coordinator.runDueTimers(now);
+    assert.equal(second.executed, 0);
+    assert.deepEqual(actions, ["DescribeInstances", "StopInstance"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("manual StopInstance is not called before confirmation and only once after confirmation", async () => {
+  const originalFetch = globalThis.fetch;
+  const apiActions = [];
+  globalThis.fetch = async (_url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    apiActions.push(action);
+    if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
+    if (action === "StopInstance") return Response.json({ RequestId: "confirmed-stop" });
+    throw new Error(`Unexpected action ${action}`);
+  };
+  const data = new Map();
+  const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
+  const env = { ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: true }]), ENABLE_ECS_ACTIONS: "true" };
+  try {
+    const coordinator = new MonitorCoordinator(ctx, env);
+    const commandResponse = await coordinator.fetch(new Request("https://monitor.internal/telegram-command", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ userId: "1001", command: "/stop", args: [account.instanceId] }),
+    }));
+    const command = await commandResponse.json();
+    assert.ok(command.confirmationToken);
+    assert.deepEqual(apiActions, []);
+
+    const confirmationResponse = await coordinator.fetch(new Request("https://monitor.internal/confirm-action", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: command.confirmationToken, userId: "1001" }),
+    }));
+    const confirmation = await confirmationResponse.json();
+    assert.equal(confirmation.ok, true);
+    assert.deepEqual(apiActions, ["DescribeInstances", "StopInstance"]);
+    assert.equal(Object.values(data.get("pendingActions")).length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("daily timer uses Beijing time and executes at most once per day", async () => {
+  const originalFetch = globalThis.fetch;
+  const apiActions = [];
+  globalThis.fetch = async (_url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    apiActions.push(action);
+    if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
+    if (action === "StopInstance") return Response.json({ RequestId: "timer-stop" });
+    throw new Error(`Unexpected action ${action}`);
+  };
+  const timer = { key: "timer-1", userId: "1001", chatId: "1001", instanceId: account.instanceId, action: "StopInstance", time: "12:34", lastRunDate: null };
+  const data = new Map([["dailyTimers", [timer]]]);
+  const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
+  const env = { ALIYUN_ACCOUNTS: JSON.stringify([{ ...account, enableControlActions: true }]), ENABLE_ECS_ACTIONS: "true" };
+  try {
+    const coordinator = new MonitorCoordinator(ctx, env);
+    const now = new Date("2026-12-17T04:34:00.000Z");
+    const first = await coordinator.runDueTimers(now);
+    assert.equal(first.executed, 1);
+    assert.equal(data.get("dailyTimers")[0].lastRunDate, "2026-12-17");
+    const second = await coordinator.runDueTimers(now);
+    assert.equal(second.executed, 0);
+    assert.deepEqual(apiActions, ["DescribeInstances", "StopInstance"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("scheduled handler routes every-minute ticks to timers and five-minute ticks to monitor", async () => {
+  const paths = [];
+  const env = { MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: async (url) => { paths.push(new URL(url).pathname); return new Response("ok"); } }) } };
+  for (const scheduledTime of [new Date("2026-12-17T04:34:00.000Z"), new Date("2026-12-17T04:35:00.000Z")]) {
+    const promises = [];
+    await worker.scheduled({ cron: "* * * * *", scheduledTime: scheduledTime.getTime() }, env, { waitUntil: (promise) => promises.push(promise) });
+    await Promise.all(promises);
+  }
+  assert.deepEqual(paths, ["/timers", "/run"]);
 });

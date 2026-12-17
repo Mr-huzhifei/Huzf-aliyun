@@ -5,7 +5,10 @@ const DEFAULT_ALERT_COOLDOWN_SECONDS = 3600;
 const OVERLIMIT_ALERT_COOLDOWN_SECONDS = 86400;
 const STOP_REQUEST_COOLDOWN_SECONDS = 900;
 const START_REQUEST_COOLDOWN_SECONDS = 1800;
+const CONFIRMATION_TTL_SECONDS = 300;
+const BEIJING_OFFSET_HOURS = 8;
 const REQUEST_TIMEOUT_MS = 12000;
+const SCHEDULE_EVERY_MINUTE = "* * * * *";
 
 export function encodeRFC3986(value) {
   return encodeURIComponent(String(value)).replace(/[!'()*]/g, (character) =>
@@ -93,6 +96,9 @@ export function parseAccounts(raw) {
     }
     if (account.enableStartActions !== undefined && typeof account.enableStartActions !== "boolean") {
       throw new Error(`Account ${index + 1} enableStartActions must be a boolean`);
+    }
+    if (account.enableControlActions !== undefined && typeof account.enableControlActions !== "boolean") {
+      throw new Error(`Account ${index + 1} enableControlActions must be a boolean`);
     }
   }
   const instanceIds = accounts.map((account) => account.instanceId);
@@ -190,12 +196,14 @@ async function changeInstanceState(account, action) {
   });
 }
 
-async function sendTelegramToChat(env, chatId, text) {
+async function sendTelegramToChat(env, chatId, text, replyMarkup = undefined) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
+  const body = { chat_id: chatId, text };
+  if (replyMarkup) body.reply_markup = replyMarkup;
   const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const result = await response.json().catch(() => null);
@@ -226,9 +234,12 @@ function telegramAdmins(env) {
   }
 }
 
-function formatInstanceStatus(account, instanceInfo, trafficGb) {
+function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
   const name = account.name || account.instanceId;
   const paused = account.paused || account.disabled ? "\n监控: 已暂停" : "";
+  const manualControls = account.enableControlActions === true && env.ENABLE_ECS_ACTIONS === "true";
+  const autoStop = account.enableActions === true && account.trafficScopeConfirmed === true && env.ENABLE_ECS_ACTIONS === "true";
+  const autoStart = autoStop && account.enableStartActions === true;
   return [
     `实例: ${name}`,
     `ID: ${account.instanceId}`,
@@ -238,11 +249,13 @@ function formatInstanceStatus(account, instanceInfo, trafficGb) {
     `公网 IP: ${instanceInfo.publicIp}`,
     `CDT 本月流量（该 AK 汇总）: ${trafficGb.toFixed(2)} GB`,
     `配置阈值: ${Number(account.trafficLimit).toFixed(2)} GB`,
-    `动作模式: ${account.enableActions === true && account.trafficScopeConfirmed === true && account.enableStartActions === true ? "已单独启用开关机" : "只监控，不开关机"}`,
+    `手动开关机: ${manualControls ? "已启用（操作需确认）" : "关闭"}`,
+    `流量超限自动关机: ${autoStop ? "已启用" : "关闭"}`,
+    `低流量自动开机: ${autoStart ? "已启用" : "关闭"}`,
   ].join("\n") + paused;
 }
 
-async function getAccountStatusText(selectedAccounts) {
+async function getAccountStatusText(selectedAccounts, env) {
   const trafficByKey = new Map();
   for (const account of selectedAccounts) {
     if (!trafficByKey.has(account.accessKeyId)) trafficByKey.set(account.accessKeyId, queryTraffic(account));
@@ -253,9 +266,42 @@ async function getAccountStatusText(selectedAccounts) {
       trafficByKey.get(account.accessKeyId),
     ]);
     if (!instanceInfo) throw new Error(`Instance not found: ${account.instanceId}`);
-    return formatInstanceStatus(account, instanceInfo, trafficGb);
+    return formatInstanceStatus(account, instanceInfo, trafficGb, env);
   }));
   return rows.join("\n\n");
+}
+
+async function answerTelegramCallback(env, callbackQueryId, text, showAlert = false) {
+  if (!env.TELEGRAM_BOT_TOKEN || !callbackQueryId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackQueryId, text, show_alert: showAlert }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    console.error("Telegram callback acknowledgement failed:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+function actionConfirmationKeyboard(token) {
+  return {
+    inline_keyboard: [[
+      { text: "确认执行", callback_data: `confirm:${token}` },
+      { text: "取消", callback_data: `cancel:${token}` },
+    ]],
+  };
+}
+
+async function workerInternalCall(env, path, payload) {
+  const id = env.MONITOR_COORDINATOR.idFromName("huzf-aliyun-monitor");
+  const coordinator = env.MONITOR_COORDINATOR.get(id);
+  return coordinator.fetch(`https://monitor.internal${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 async function handleTelegramWebhook(request, env) {
@@ -273,18 +319,45 @@ async function handleTelegramWebhook(request, env) {
   } catch {
     return new Response("Bad Request", { status: 400 });
   }
-  const message = update?.message;
-  if (!message?.chat?.id || typeof message.text !== "string") return new Response("ok");
+  const callback = update?.callback_query;
+  const message = callback?.message || update?.message;
+  const actorId = String(callback?.from?.id || message?.from?.id || "");
+  const chatId = message?.chat?.id ? String(message.chat.id) : "";
+  const admins = telegramAdmins(env);
 
-  const chatId = String(message.chat.id);
+  if (callback?.id) {
+    const data = String(callback.data || "");
+    const [verb, token] = data.split(":", 2);
+    if (!admins.has(actorId)) {
+      await answerTelegramCallback(env, callback.id, "无权限", true);
+      return new Response("ok");
+    }
+    if (verb === "cancel") {
+      await workerInternalCall(env, "/cancel-action", { token, userId: actorId });
+      await answerTelegramCallback(env, callback.id, "已取消");
+      if (chatId) await sendTelegramToChat(env, chatId, "操作已取消。");
+      return new Response("ok");
+    }
+    if (verb === "confirm") {
+      const response = await workerInternalCall(env, "/confirm-action", { token, userId: actorId });
+      const result = await response.json().catch(() => ({}));
+      await answerTelegramCallback(env, callback.id, response.ok ? "已处理" : "无法执行", !response.ok);
+      if (chatId) await sendTelegramToChat(env, chatId, result.message || (response.ok ? "操作已处理。" : "确认已失效或操作未获授权。"));
+      return new Response("ok");
+    }
+    await answerTelegramCallback(env, callback.id, "无效按钮", true);
+    return new Response("ok");
+  }
+
+  if (!message?.chat?.id || typeof message.text !== "string") return new Response("ok");
   const userId = String(message.from?.id || "");
   const parts = message.text.trim().split(/\s+/);
   const command = parts[0].split("@", 1)[0].toLowerCase();
-  const admins = telegramAdmins(env);
   let reply;
+  let replyMarkup;
 
   if (command === "/start" || command === "/help" || command === "/menu") {
-    reply = "阿里云监控机器人已在线。支持查询：/list（全部实例）、/status <实例名或ID>。流量显示为该 AK 的 CDT 本月汇总。ECS 开关机操作当前关闭。";
+    reply = "阿里云监控机器人在线。\n查询：/list、/status <实例名或ID>。\n操作：/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>（均需点击确认）。\n定时：/timers、/timer_start <实例名或ID> <HH:MM>、/timer_stop <实例名或ID> <HH:MM>、/timer_delete <实例名或ID> <start|stop> <HH:MM>（北京时间每日重复）。\n开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true。";
   } else if (command === "/list" || command === "/status") {
     if (!admins.has(userId)) {
       reply = "无权限：此命令仅限配置的管理员使用。";
@@ -298,19 +371,33 @@ async function handleTelegramWebhook(request, env) {
         if (command === "/status" && !selected.length) {
           reply = "未找到实例。用法：/status <实例名或ID>";
         } else {
-          reply = await getAccountStatusText(selected);
+          reply = await getAccountStatusText(selected, env);
         }
       } catch (error) {
         console.error("Telegram status query failed:", error instanceof Error ? error.message : "unknown error");
         reply = "查询失败，请检查 RAM 的 ECS/CDT 读取权限，稍后重试。";
       }
     }
+  } else if (["/start_instance", "/stop", "/reboot", "/timer_start", "/timer_stop", "/timer_delete", "/timers"].includes(command)) {
+    if (!admins.has(userId)) {
+      reply = "无权限：此命令仅限配置的管理员使用。";
+    } else {
+      const response = await workerInternalCall(env, "/telegram-command", {
+        userId,
+        chatId,
+        command,
+        args: parts.slice(1),
+      });
+      const result = await response.json().catch(() => ({}));
+      reply = result.message || "命令处理失败，请稍后重试。";
+      replyMarkup = result.confirmationToken ? actionConfirmationKeyboard(result.confirmationToken) : undefined;
+    }
   } else {
     return new Response("ok");
   }
 
   try {
-    await sendTelegramToChat(env, chatId, reply);
+    await sendTelegramToChat(env, chatId, reply, replyMarkup);
     return new Response("ok");
   } catch (error) {
     console.error("Telegram webhook reply failed:", error instanceof Error ? error.message : "unknown error");
@@ -428,21 +515,222 @@ export class MonitorCoordinator {
   }
 
   async fetch(request) {
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/run") {
-      return new Response("Not found", { status: 404 });
-    }
-    const execution = this.queue.then(() => this.run());
+    if (request.method !== "POST") return new Response("Not found", { status: 404 });
+    const path = new URL(request.url).pathname;
+    const handler = path === "/telegram-command" ? () => this.handleTelegramCommand(request)
+      : path === "/confirm-action" ? () => this.confirmAction(request)
+      : path === "/cancel-action" ? () => this.cancelAction(request)
+      : path === "/run" ? () => this.run()
+      : path === "/timers" ? () => this.runDueTimers()
+      : null;
+    if (!handler) return new Response("Not found", { status: 404 });
+
+    const execution = this.queue.then(handler);
     this.queue = execution.catch(() => undefined);
     try {
       const result = await execution;
-      return Response.json(result);
+      return result instanceof Response ? result : Response.json(result);
     } catch (error) {
       console.error("Monitor execution failed:", error instanceof Error ? error.message : "unknown error");
       return Response.json({ ok: false, error: error instanceof Error ? error.message : "unknown error" }, { status: 500 });
     }
   }
 
+  async handleTelegramCommand(request) {
+    try {
+      const input = await request.json();
+      const userId = String(input.userId || "");
+      const chatId = String(input.chatId || "");
+      const command = String(input.command || "");
+      const args = Array.isArray(input.args) ? input.args.map(String) : [];
+      const accounts = parseAccounts(this.env.ALIYUN_ACCOUNTS);
+
+      if (command === "/timers") {
+        const timers = (await this.ctx.storage.get("dailyTimers")) || [];
+        const visible = timers.filter((timer) => timer.userId === userId);
+        const text = visible.length
+          ? `每日定时任务：\n${visible.map((timer) => `- ${timer.action === "StartInstance" ? "开机" : "关机"} ${timer.instanceId} @ ${timer.time} 北京时间`).join("\n")}`
+          : "没有已配置的每日定时任务。";
+        return Response.json({ ok: true, message: text });
+      }
+
+      const verb = command === "/start_instance" ? "StartInstance"
+        : command === "/stop" ? "StopInstance"
+        : command === "/reboot" ? "RebootInstance"
+        : command === "/timer_start" ? "TimerStart"
+        : command === "/timer_stop" ? "TimerStop"
+        : command === "/timer_delete" ? "TimerDelete"
+        : null;
+      if (!verb || !args.length) {
+        return Response.json({ ok: false, message: "用法不正确。使用 /help 查看命令格式。" }, { status: 400 });
+      }
+
+      const suffixCount = verb === "TimerDelete" ? 2 : (verb === "TimerStart" || verb === "TimerStop" ? 1 : 0);
+      const selector = args.slice(0, Math.max(1, args.length - suffixCount)).join(" ").trim();
+      const account = accounts.find((entry) => entry.instanceId === selector || entry.name === selector);
+      if (!account) return Response.json({ ok: false, message: "未找到该实例。" }, { status: 404 });
+
+      if (verb === "TimerDelete") {
+        if (args.length < 3 || !["start", "stop"].includes(args.at(-2)) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.at(-1))) {
+          return Response.json({ ok: false, message: "用法：/timer_delete <实例名或ID> <start|stop> <HH:MM> (北京时间)" }, { status: 400 });
+        }
+        const key = `${account.instanceId}:${args.at(-2) === "start" ? "StartInstance" : "StopInstance"}:${args.at(-1)}`;
+        const timers = (await this.ctx.storage.get("dailyTimers")) || [];
+        const remaining = timers.filter((timer) => timer.key !== key || timer.userId !== userId);
+        await this.ctx.storage.put("dailyTimers", remaining);
+        return Response.json({ ok: true, message: remaining.length === timers.length ? "没有找到对应定时任务。" : "定时任务已删除。" });
+      }
+
+      if (verb === "TimerStart" || verb === "TimerStop") {
+        if (account.enableControlActions !== true || this.env.ENABLE_ECS_ACTIONS !== "true") {
+          return Response.json({ ok: false, message: "该实例的定时控制未启用；需要账号 enableControlActions 和全局 ENABLE_ECS_ACTIONS。" }, { status: 403 });
+        }
+        const timeText = args.at(-1);
+        if (!timeText || !/^([01]\d|2[0-3]):[0-5]\d$/.test(timeText)) {
+          return Response.json({ ok: false, message: `用法：${command} <实例名或ID> <HH:MM> (北京时间)` }, { status: 400 });
+        }
+        const action = verb === "TimerStart" ? "StartInstance" : "StopInstance";
+        const key = `${account.instanceId}:${action}:${timeText}`;
+        const pending = await this.createPendingAction(userId, { type: "add_timer", instanceId: account.instanceId, action, timeText, key, chatId });
+        return Response.json({ ok: true, message: `确认添加每日${action === "StartInstance" ? "开机" : "关机"}任务？\n实例：${account.name || account.instanceId}\n时间：${timeText} 北京时间`, confirmationToken: pending.token });
+      }
+
+      if (!["StartInstance", "StopInstance", "RebootInstance"].includes(verb)) {
+        return Response.json({ ok: false, message: "不支持的命令。" }, { status: 400 });
+      }
+      if (account.enableControlActions !== true || this.env.ENABLE_ECS_ACTIONS !== "true") {
+        return Response.json({ ok: false, message: "该实例的手动控制未启用；需要账号 enableControlActions 和全局 ENABLE_ECS_ACTIONS。" }, { status: 403 });
+      }
+      const pending = await this.createPendingAction(userId, { type: "ecs_action", instanceId: account.instanceId, action: verb, chatId });
+      const labels = { StartInstance: "开机", StopInstance: "关机", RebootInstance: "重启" };
+      return Response.json({ ok: true, message: `请确认对 ${account.name || account.instanceId} 执行${labels[verb]}。此确认仅 5 分钟有效。`, confirmationToken: pending.token });
+    } catch (error) {
+      console.error("Telegram control command failed:", error instanceof Error ? error.message : "unknown error");
+      return Response.json({ ok: false, message: "命令处理失败，请检查配置后重试。" }, { status: 500 });
+    }
+  }
+
+  async createPendingAction(userId, payload) {
+    const token = crypto.randomUUID().replaceAll("-", "");
+    const pending = (await this.ctx.storage.get("pendingActions")) || {};
+    pending[token] = { ...payload, userId, expiresAt: Date.now() + CONFIRMATION_TTL_SECONDS * 1000 };
+    await this.ctx.storage.put("pendingActions", pending);
+    return { token };
+  }
+
+  async cancelAction(request) {
+    const { token, userId } = await request.json();
+    const pending = (await this.ctx.storage.get("pendingActions")) || {};
+    const entry = pending[token];
+    if (!entry || entry.userId !== String(userId)) return Response.json({ ok: false, message: "操作已过期或无权限。" }, { status: 403 });
+    delete pending[token];
+    await this.ctx.storage.put("pendingActions", pending);
+    return Response.json({ ok: true, message: "操作已取消。" });
+  }
+
+  async confirmAction(request) {
+    const { token, userId } = await request.json();
+    const pending = (await this.ctx.storage.get("pendingActions")) || {};
+    const entry = pending[token];
+    if (!entry || entry.userId !== String(userId) || entry.expiresAt < Date.now()) {
+      delete pending[token];
+      await this.ctx.storage.put("pendingActions", pending);
+      return Response.json({ ok: false, message: "确认已过期或无权限，未执行任何操作。" }, { status: 403 });
+    }
+    delete pending[token];
+    await this.ctx.storage.put("pendingActions", pending);
+
+    try {
+      const accounts = parseAccounts(this.env.ALIYUN_ACCOUNTS);
+      const account = accounts.find((candidate) => candidate.instanceId === entry.instanceId);
+      if (!account || account.enableControlActions !== true || this.env.ENABLE_ECS_ACTIONS !== "true") {
+        return Response.json({ ok: false, message: "实例不存在或手动控制授权已关闭，未执行操作。" }, { status: 403 });
+      }
+
+      if (entry.type === "add_timer") {
+        const timers = (await this.ctx.storage.get("dailyTimers")) || [];
+        if (timers.some((timer) => timer.key === entry.key)) return Response.json({ ok: false, message: "该每日定时任务已存在。" }, { status: 409 });
+        if (timers.some((timer) => timer.instanceId === entry.instanceId && timer.action === entry.action)) {
+          return Response.json({ ok: false, message: "每台实例每种操作仅允许配置一个每日时间，请先删除旧任务。" }, { status: 409 });
+        }
+        timers.push({ key: entry.key, userId: entry.userId, chatId: entry.chatId, instanceId: entry.instanceId, action: entry.action, time: entry.timeText, lastRunDate: null });
+        await this.ctx.storage.put("dailyTimers", timers);
+        return Response.json({ ok: true, message: `每日定时任务已添加：${entry.timeText} 北京时间。` });
+      }
+
+      const latestStatus = await queryInstanceStatus(account);
+      if (!latestStatus) return Response.json({ ok: false, message: "实例不存在或无法读取，未执行操作。" }, { status: 404 });
+      if (entry.action === "StartInstance" && latestStatus !== "Stopped") {
+        return Response.json({ ok: false, message: `当前实例状态为 ${latestStatus}，仅 Stopped 状态允许开机。` }, { status: 409 });
+      }
+      if (entry.action === "StopInstance" && latestStatus !== "Running") {
+        return Response.json({ ok: false, message: `当前实例状态为 ${latestStatus}，仅 Running 状态允许关机。` }, { status: 409 });
+      }
+      if (entry.action === "RebootInstance" && latestStatus !== "Running") {
+        return Response.json({ ok: false, message: `当前实例状态为 ${latestStatus}，仅 Running 状态允许重启。` }, { status: 409 });
+      }
+      const cooldownKey = `manual:${entry.action}`;
+      const actionState = instanceState((await this.ctx.storage.get("monitorState")) || { instances: {} }, account.instanceId);
+      const lastAction = Number(actionState[cooldownKey] || 0);
+      const cooldown = entry.action === "StopInstance" ? STOP_REQUEST_COOLDOWN_SECONDS : START_REQUEST_COOLDOWN_SECONDS;
+      if (Date.now() / 1000 - lastAction < cooldown) return Response.json({ ok: false, message: "该实例操作冷却中，请稍后再试。" }, { status: 429 });
+
+      await changeInstanceState(account, entry.action);
+      actionState[cooldownKey] = Math.floor(Date.now() / 1000);
+      const state = (await this.ctx.storage.get("monitorState")) || { instances: {} };
+      instanceState(state, account.instanceId)[cooldownKey] = actionState[cooldownKey];
+      await this.ctx.storage.put("monitorState", state);
+      return Response.json({ ok: true, message: `${account.name || account.instanceId} 已提交${entry.action === "StartInstance" ? "开机" : entry.action === "StopInstance" ? "关机" : "重启"}请求。` });
+    } catch (error) {
+      console.error("Confirmed control action failed:", error instanceof Error ? error.message : "unknown error");
+      return Response.json({ ok: false, message: "云 API 操作失败；请检查 RAM 权限和实例状态。" }, { status: 502 });
+    }
+  }
+
+  async runDueTimers(now = new Date()) {
+    const timers = (await this.ctx.storage.get("dailyTimers")) || [];
+    if (!timers.length) return { ok: true, due: 0, executed: 0 };
+    const beijingNow = new Date(now.getTime() + BEIJING_OFFSET_HOURS * 60 * 60 * 1000);
+    const dateKey = beijingNow.toISOString().slice(0, 10);
+    const currentMinutes = beijingNow.getUTCHours() * 60 + beijingNow.getUTCMinutes();
+    let executed = 0;
+    const accounts = parseAccounts(this.env.ALIYUN_ACCOUNTS);
+    const byId = new Map(accounts.map((account) => [account.instanceId, account]));
+    for (const timer of timers) {
+      const [hour, minute] = timer.time.split(":").map(Number);
+      const targetMinutes = hour * 60 + minute;
+      const elapsedMinutes = currentMinutes - targetMinutes;
+      if (elapsedMinutes < 0 || elapsedMinutes >= 5 || timer.lastRunDate === dateKey || timer.lastAttemptDate === dateKey) continue;
+      const account = byId.get(timer.instanceId);
+      if (!account || account.enableControlActions !== true || this.env.ENABLE_ECS_ACTIONS !== "true") continue;
+      try {
+        const latestStatus = await queryInstanceStatus(account);
+        if (!latestStatus) continue;
+        if (timer.action === "StartInstance" && latestStatus !== "Stopped") continue;
+        if (timer.action === "StopInstance" && latestStatus !== "Running") continue;
+        timer.lastAttemptDate = dateKey;
+        await this.ctx.storage.put("dailyTimers", timers);
+        await changeInstanceState(account, timer.action);
+        timer.lastRunDate = dateKey;
+        executed += 1;
+        console.log(JSON.stringify({ event: "daily_timer_action", instanceId: timer.instanceId, action: timer.action, time: timer.time }));
+        if (timer.chatId) {
+          await sendTelegramToChat(this.env, timer.chatId, `定时${timer.action === "StartInstance" ? "开机" : "关机"}请求已提交\n实例：${account.name || account.instanceId}\n时间：${timer.time} 北京时间`).catch(() => undefined);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "unknown error";
+        console.error(JSON.stringify({ event: "daily_timer_failed", instanceId: timer.instanceId, action: timer.action, error: message }));
+        if (timer.chatId) {
+          await sendTelegramToChat(this.env, timer.chatId, `定时任务失败\n实例：${timer.instanceId}\n请检查 ECS 状态和 RAM 权限。`).catch(() => undefined);
+        }
+      }
+    }
+    await this.ctx.storage.put("dailyTimers", timers);
+    return { ok: true, due: timers.filter((timer) => timer.lastRunDate === dateKey).length, executed };
+  }
+
   async run() {
+    await this.runDueTimers();
     const accounts = parseAccounts(this.env.ALIYUN_ACCOUNTS);
     const state = (await this.ctx.storage.get("monitorState")) || { instances: {} };
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -493,11 +781,13 @@ export class MonitorCoordinator {
 }
 
 export default {
-  async scheduled(_controller, env, executionContext) {
+  async scheduled(controller, env, executionContext) {
     const coordinatorId = env.MONITOR_COORDINATOR.idFromName("huzf-aliyun-monitor");
     const coordinator = env.MONITOR_COORDINATOR.get(coordinatorId);
+    const runMonitor = controller.cron === SCHEDULE_EVERY_MINUTE && Number(controller.scheduledTime ? new Date(controller.scheduledTime).getUTCMinutes() : new Date().getUTCMinutes()) % 5 === 0;
+    const path = runMonitor ? "/run" : "/timers";
     executionContext.waitUntil(
-      coordinator.fetch("https://monitor.internal/run", { method: "POST" }).then(async (response) => {
+      coordinator.fetch(`https://monitor.internal${path}`, { method: "POST" }).then(async (response) => {
         if (!response.ok) console.error("Scheduled monitor failed:", await response.text());
       }),
     );
