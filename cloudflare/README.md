@@ -56,11 +56,15 @@ Wrangler prompts for each value. Telegram secrets are optional; without both, mo
 
 ## Deploy
 
+The Worker name has been bootstrapped in Cloudflare using `wrangler.bootstrap.toml`, which has **no Cron Trigger and no configured secrets**. The deployed shell only returns 404 to HTTP requests; it does not query Aliyun or control ECS.
+
+After rotated RAM credentials are stored as secrets, deploy the scheduled monitor from this directory:
+
 ```sh
 npx wrangler deploy
 ```
 
-The Cron Trigger `*/5 * * * *` runs in UTC. The Durable Object is configured in `wrangler.toml` to serialize runs and persist state.
+This uses `wrangler.toml`; its Cron Trigger `*/5 * * * *` runs in UTC. The Durable Object is configured to serialize runs and persist state. Do not deploy the scheduled configuration until `ALIYUN_ACCOUNTS` is configured.
 
 ## Enable ECS actions (opt-in, after validation only)
 
