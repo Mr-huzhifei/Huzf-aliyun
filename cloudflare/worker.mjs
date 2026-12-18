@@ -388,7 +388,12 @@ function timerActionKeyboard(instanceId, existingTimers = []) {
       { text: `🌙 关机 ${time}`, callback_data: `timer:stop:${instanceId}:${time}` },
     ]);
   }
-  if (existingTimers.length) rows.push([{ text: `🗑 删除已有定时 (${existingTimers.length})`, callback_data: `timers-delete-menu:${instanceId}` }]);
+  if (existingTimers.length) {
+    rows.push(...existingTimers.slice(0, 10).map((timer) => [{
+      text: `🗑 删除 ${timer.action === "StartInstance" ? "开机" : "关机"} · ${timer.time}`,
+      callback_data: `delete:${timer.id}`,
+    }]));
+  }
   rows.push([{ text: "⬅ 返回实例", callback_data: `info:${instanceId}` }]);
   return { inline_keyboard: rows };
 }
@@ -398,8 +403,8 @@ function timerListKeyboard(timers, instanceId) {
     text: `🗑 ${timer.action === "StartInstance" ? "开机" : "关机"} · ${timer.time}`,
     callback_data: `delete:${timer.id}`,
   }]);
-  if (!rows.length) rows.push([{ text: "暂无定时任务", callback_data: `timer-menu:${instanceId}` }]);
-  rows.push([{ text: "⬅ 返回定时菜单", callback_data: `timer-menu:${instanceId}` }]);
+  if (!rows.length) rows.push([{ text: "暂无定时任务", callback_data: "menu" }]);
+  rows.push([{ text: "⬅ 返回主菜单", callback_data: "menu" }]);
   return { inline_keyboard: rows };
 }
 
@@ -413,7 +418,7 @@ function instanceActionKeyboard(account, env) {
       { text: "🔁 重启", callback_data: `op:reboot:${account.instanceId}` },
     ]);
   }
-  if (canControl) rows.push([{ text: "⏰ 定时任务", callback_data: `timer-menu:${account.instanceId}` }]);
+  rows.push([{ text: "⏰ 定时任务", callback_data: `timer-menu:${account.instanceId}` }]);
   rows.push([
     { text: "📋 全部实例", callback_data: "pickpage:list:0" },
     { text: "🔎 选择查询", callback_data: "pickpage:status:0" },
@@ -516,8 +521,16 @@ async function handleTelegramWebhook(request, env) {
         const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
         const result = await response.json().catch(() => ({}));
         await answerTelegramCallback(env, callback.id, "定时任务");
-        const timers = result.timers || [];
-        await replyToCallbackMessage(env, callback, `${result.message || "无定时任务。"}\n选择添加或删除定时操作：`, timerActionKeyboard(selected.instanceId, timers));
+        const timers = (result.timers || []).filter((timer) => timer.instanceId === selected.instanceId);
+        await replyToCallbackMessage(env, callback, `${timers.length ? "⏰ 每日定时任务" : "还没有每日定时任务"}\n选择常用时间添加；已有任务可直接点删除。`, timerActionKeyboard(selected.instanceId, timers));
+        return new Response("ok");
+      }
+      if (action === "timer_delete") {
+        const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
+        const result = await response.json().catch(() => ({}));
+        const timers = (result.timers || []).filter((timer) => timer.instanceId === selected.instanceId);
+        await answerTelegramCallback(env, callback.id, "删除定时任务");
+        await replyToCallbackMessage(env, callback, "选择要删除的定时任务：", timerListKeyboard(timers, selected.instanceId));
         return new Response("ok");
       }
       const command = {
@@ -716,16 +729,30 @@ async function handleTelegramWebhook(request, env) {
   } else if (["/start_instance", "/stop", "/reboot", "/timer_start", "/timer_stop", "/timer_delete", "/timers"].includes(command)) {
     if (!admins.has(userId)) {
       reply = "无权限：此命令仅限配置的管理员使用。";
-    } else {
-      const response = await workerInternalCall(env, "/telegram-command", {
-        userId,
-        chatId,
-        command,
-        args: parts.slice(1),
-      });
+    } else if (command === "/timers") {
+      const response = await workerInternalCall(env, "/telegram-command", { userId, chatId, command, args: [] });
       const result = await response.json().catch(() => ({}));
-      reply = result.message || "命令处理失败，请稍后重试。";
-      replyMarkup = result.confirmationToken ? actionConfirmationKeyboard(result.confirmationToken) : undefined;
+      const timers = result.timers || [];
+      reply = timers.length ? result.message : "目前没有每日定时任务。\n先选实例，再点「⏰ 定时任务」添加。";
+      replyMarkup = timerListKeyboard(timers);
+    } else {
+      const args = parts.slice(1);
+      if (args.length === 0 && ["/start_instance", "/stop", "/reboot", "/timer_start", "/timer_stop", "/timer_delete"].includes(command)) {
+        const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+        const action = command === "/start_instance" ? "start"
+          : command === "/stop" ? "stop"
+          : command === "/reboot" ? "reboot"
+          : command === "/timer_start" ? "timer_start"
+          : command === "/timer_stop" ? "timer_stop"
+          : "timer_delete";
+        reply = "选择要操作的 ECS 实例：";
+        replyMarkup = instancePickerKeyboard(accounts, action);
+      } else {
+        const response = await workerInternalCall(env, "/telegram-command", { userId, chatId, command, args });
+        const result = await response.json().catch(() => ({}));
+        reply = result.message || "命令处理失败，请稍后重试。";
+        replyMarkup = result.confirmationToken ? actionConfirmationKeyboard(result.confirmationToken) : undefined;
+      }
     }
   } else {
     return new Response("ok");
