@@ -1,6 +1,6 @@
 # Cloudflare Workers monitor (separate from the server version)
 
-This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The example configuration defaults to dry-run. The deployed account is explicitly configured for 180 GB CDT account-aggregate threshold stop and low-traffic auto-start on the configured Hong Kong ECS; production flags live only in Cloudflare Secrets, not in this repository. CDT `TrafficDetails` includes account-level product usage such as EIP/CBWP, so this threshold is not a per-ECS-only counter.
+This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The example configuration defaults to dry-run. The deployed account is configured for 180 GB CDT account-aggregate threshold stop and low-traffic auto-start on the configured Hong Kong ECS. This account has one discovered ECS, but CDT `TrafficDetails` may include EIP/CBWP usage and is not a per-ECS-only counter. Production action flags live only in Cloudflare Secrets, not in this repository.
 
 ## Important safety and API scope
 
@@ -59,7 +59,7 @@ Wrangler prompts for each value. Telegram secrets are optional; without alert to
 
 ## Deploy
 
-The Worker was initially bootstrapped using `wrangler.bootstrap.toml`. The active deployment uses `wrangler.toml`, runs a one-minute Cron (monitor every five minutes; daily timers every minute), and handles Telegram webhook commands. The configured production account has opted into a 180 GB CDT AK-aggregate stop and low-traffic start; these flags are kept in Cloudflare Secrets, not this repository.
+The Worker was initially bootstrapped using `wrangler.bootstrap.toml`. The active deployment uses `wrangler.toml`, runs a one-minute Cron (monitor every five minutes; daily timers every minute), and handles Telegram webhook commands. The configured production account is opted into a 180 GB AK-level CDT aggregate stop/start threshold and confirmed manual controls; CDT aggregate includes products such as EIP/CBWP and is not per-ECS-only. These flags are held in Cloudflare Secrets, not this repository. The example config below remains disabled by default.
 
 After rotated RAM credentials are stored as secrets, deploy the scheduled monitor from this directory:
 

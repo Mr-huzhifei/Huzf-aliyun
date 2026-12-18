@@ -169,6 +169,29 @@ test("explicitly confirmed action flags call StopInstance only after threshold i
   }
 });
 
+test("authorized low-traffic policy starts a stopped instance only with both action flags", async () => {
+  const originalFetch = globalThis.fetch;
+  const actions = [];
+  globalThis.fetch = async (_url, init) => {
+    const action = new URLSearchParams(init.body).get("Action");
+    actions.push(action);
+    if (action === "ListCdtInternetTraffic") return Response.json({ TrafficDetails: [{ Traffic: String(2 * 1024 ** 3) }] });
+    if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Stopped" }] } });
+    if (action === "StartInstance") return Response.json({ RequestId: "start-request" });
+    throw new Error(`Unexpected action ${action}`);
+  };
+  const accountWithActions = { ...account, enableActions: true, trafficScopeConfirmed: true, enableStartActions: true };
+  const ctx = { storage: { get: async () => undefined, put: async () => undefined } };
+  try {
+    const result = await new MonitorCoordinator(ctx, { ALIYUN_ACCOUNTS: JSON.stringify([accountWithActions]), ENABLE_ECS_ACTIONS: "true" })
+      .run();
+    assert.equal(result.results[0].action, "start-requested");
+    assert.deepEqual(actions.sort(), ["DescribeInstances", "ListCdtInternetTraffic", "StartInstance"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("Telegram webhook validates its secret and replies to start commands", async () => {
   const originalFetch = globalThis.fetch;
   const sent = [];
