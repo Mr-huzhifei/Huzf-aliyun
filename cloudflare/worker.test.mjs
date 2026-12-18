@@ -214,7 +214,34 @@ test("Telegram webhook validates its secret and replies to start commands", asyn
     assert.equal(response.status, 200);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].body.chat_id, "555");
-    assert.match(sent[0].body.text, /开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true/);
+    assert.match(sent[0].body.text, /开关机需二次确认/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("/start sends instance buttons and menu callback returns main menu", async () => {
+  const originalFetch = globalThis.fetch;
+  const sent = [];
+  const callbackAnswers = [];
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    const body = JSON.parse(init.body);
+    if (target.includes("answerCallbackQuery")) callbackAnswers.push(body);
+    else sent.push(body);
+    return Response.json({ ok: true });
+  };
+  const env = { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_WEBHOOK_SECRET: "test-hook-secret", TELEGRAM_ADMIN_IDS: "[\"1001\"]", ALIYUN_ACCOUNTS: JSON.stringify([account]) };
+  const request = (update) => new Request("https://worker.test/telegram", {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" }, body: JSON.stringify(update),
+  });
+  try {
+    await worker.fetch(request({ message: { chat: { id: 1001 }, from: { id: 1001 }, text: "/start" } }), env);
+    assert.match(sent[0].text, /选择实例菜单查看状态或操作/);
+    assert.equal(sent[0].reply_markup.inline_keyboard[0][0].callback_data, `info:${account.instanceId}`);
+    await worker.fetch(request({ callback_query: { id: "menu-callback", from: { id: 1001 }, data: "menu", message: { chat: { id: 1001 } } } }), env);
+    assert.equal(callbackAnswers.length, 1);
+    assert.match(sent[1].text, /选择实例查看状态/);
   } finally {
     globalThis.fetch = originalFetch;
   }

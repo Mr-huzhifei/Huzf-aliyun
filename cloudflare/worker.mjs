@@ -288,9 +288,37 @@ async function answerTelegramCallback(env, callbackQueryId, text, showAlert = fa
 function actionConfirmationKeyboard(token) {
   return {
     inline_keyboard: [[
-      { text: "确认执行", callback_data: `confirm:${token}` },
+      { text: "✅ 确认执行", callback_data: `confirm:${token}` },
       { text: "取消", callback_data: `cancel:${token}` },
     ]],
+  };
+}
+
+function mainMenuKeyboard(accounts) {
+  const rows = accounts.slice(0, 20).map((account) => [{
+    text: `📊 ${String(account.name || account.instanceId).slice(0, 40)}`,
+    callback_data: `info:${account.instanceId}`,
+  }]);
+  if (!accounts.length) rows.push([{ text: "暂无监控实例", callback_data: "menu" }]);
+  rows.push([{ text: "⏰ 定时任务", callback_data: "command:timers" }, { text: "❔ 帮助", callback_data: "command:help" }]);
+  return { inline_keyboard: rows };
+}
+
+function menuShortcutKeyboard() {
+  return { inline_keyboard: [[{ text: "🏠 打开实例菜单", callback_data: "menu" }]] };
+}
+
+function instanceActionKeyboard(instanceId) {
+  return {
+    inline_keyboard: [
+      [{ text: "🔄 刷新状态", callback_data: `info:${instanceId}` }],
+      [
+        { text: "▶️ 开机", callback_data: `op:start:${instanceId}` },
+        { text: "⏹ 关机", callback_data: `op:stop:${instanceId}` },
+      ],
+      [{ text: "🔁 重启", callback_data: `op:reboot:${instanceId}` }],
+      [{ text: "⬅️ 返回实例列表", callback_data: "menu" }],
+    ],
   };
 }
 
@@ -327,15 +355,75 @@ async function handleTelegramWebhook(request, env) {
 
   if (callback?.id) {
     const data = String(callback.data || "");
-    const [verb, token] = data.split(":", 2);
+    const parts = data.split(":");
+    const [verb, token, ...subjectParts] = parts;
+    const subject = subjectParts.join(":");
     if (!admins.has(actorId)) {
       await answerTelegramCallback(env, callback.id, "无权限", true);
       return new Response("ok");
     }
+    if (verb === "menu") {
+      try {
+        const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+        await answerTelegramCallback(env, callback.id, "主菜单");
+        await sendTelegramToChat(env, chatId, "阿里云 ECS 管理菜单\\n选择实例查看状态，或打开定时任务。", mainMenuKeyboard(accounts));
+      } catch {
+        await answerTelegramCallback(env, callback.id, "监控配置尚未就绪", true);
+      }
+      return new Response("ok");
+    }
+    if (verb === "command") {
+      if (token === "help") {
+        await answerTelegramCallback(env, callback.id, "帮助");
+        await sendTelegramToChat(env, chatId, "命令：/list、/status [实例名或ID]、/start_instance <实例>、/stop <实例>、/reboot <实例>、/timers、/timer_start <实例> <HH:MM>、/timer_stop <实例> <HH:MM>、/timer_delete <实例> <start|stop> <HH:MM>。所有操作需确认；时间为北京时间。\\nECS 控制还需要管理员身份、账号授权及 ECS 写权限。");
+        return new Response("ok");
+      }
+      if (token === "timers") {
+        const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
+        const result = await response.json().catch(() => ({}));
+        await answerTelegramCallback(env, callback.id, "定时任务");
+        await sendTelegramToChat(env, chatId, result.message || "查询定时任务失败。");
+        return new Response("ok");
+      }
+      await answerTelegramCallback(env, callback.id, "无效按钮", true);
+      return new Response("ok");
+    }
+    if (verb === "info") {
+      try {
+        const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+        const selected = accounts.find((account) => account.instanceId === token);
+        if (!selected) {
+          await answerTelegramCallback(env, callback.id, "未找到该实例", true);
+          return new Response("ok");
+        }
+        const status = await getAccountStatusText([selected], env);
+        await answerTelegramCallback(env, callback.id, "状态已刷新");
+        await sendTelegramToChat(env, chatId, status, instanceActionKeyboard(selected.instanceId));
+      } catch (error) {
+        console.error("Telegram menu status failed:", error instanceof Error ? error.message : "unknown error");
+        await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 读取权限", true);
+      }
+      return new Response("ok");
+    }
+    if (verb === "op") {
+      const command = token === "start" ? "/start_instance" : token === "stop" ? "/stop" : token === "reboot" ? "/reboot" : null;
+      if (!command || !subject) {
+        await answerTelegramCallback(env, callback.id, "无效操作", true);
+        return new Response("ok");
+      }
+      const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command, args: [subject] });
+      const result = await response.json().catch(() => ({}));
+      await answerTelegramCallback(env, callback.id, response.ok ? "需要确认" : "未获授权", !response.ok);
+      if (chatId && result.message) {
+        await sendTelegramToChat(env, chatId, result.message, result.confirmationToken ? actionConfirmationKeyboard(result.confirmationToken) : undefined);
+      }
+      return new Response("ok");
+    }
     if (verb === "cancel") {
-      await workerInternalCall(env, "/cancel-action", { token, userId: actorId });
-      await answerTelegramCallback(env, callback.id, "已取消");
-      if (chatId) await sendTelegramToChat(env, chatId, "操作已取消。");
+      const response = await workerInternalCall(env, "/cancel-action", { token, userId: actorId });
+      const result = await response.json().catch(() => ({}));
+      await answerTelegramCallback(env, callback.id, response.ok ? "已取消" : "操作已过期或无权取消", !response.ok);
+      if (chatId) await sendTelegramToChat(env, chatId, result.message || (response.ok ? "操作已取消。" : "操作已过期或无权取消。"));
       return new Response("ok");
     }
     if (verb === "confirm") {
@@ -357,7 +445,12 @@ async function handleTelegramWebhook(request, env) {
   let replyMarkup;
 
   if (command === "/start" || command === "/help" || command === "/menu") {
-    reply = "阿里云监控机器人在线。\n查询：/list、/status（全部实例）、/status <实例名或ID>（单台实例）。\n操作：/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>（均需点击确认）。\n定时：/timers、/timer_start <实例名或ID> <HH:MM>、/timer_stop <实例名或ID> <HH:MM>、/timer_delete <实例名或ID> <start|stop> <HH:MM>（北京时间每日重复）。\n开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true。";
+    reply = "阿里云监控机器人在线。选择实例菜单查看状态或操作；开关机需二次确认。也可使用：/list、/status [实例名或ID]、/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>、/timers。";
+    try {
+      replyMarkup = mainMenuKeyboard(parseAccounts(env.ALIYUN_ACCOUNTS));
+    } catch {
+      replyMarkup = { inline_keyboard: [[{ text: "功能帮助", callback_data: "command:help" }]] };
+    }
   } else if (command === "/list" || command === "/status") {
     if (!admins.has(userId)) {
       reply = "无权限：此命令仅限配置的管理员使用。";
@@ -372,6 +465,9 @@ async function handleTelegramWebhook(request, env) {
           reply = "未找到实例。发 /status 查看全部实例，或使用 /status <实例名或ID> 查询单台。";
         } else {
           reply = await getAccountStatusText(selected, env);
+          replyMarkup = command === "/status" && selected.length === 1
+            ? instanceActionKeyboard(selected[0].instanceId)
+            : { inline_keyboard: [[{ text: "🏠 打开实例菜单", callback_data: "menu" }]] };
         }
       } catch (error) {
         console.error("Telegram status query failed:", error instanceof Error ? error.message : "unknown error");
