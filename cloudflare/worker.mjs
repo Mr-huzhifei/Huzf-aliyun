@@ -348,11 +348,33 @@ function mainMenuKeyboard(accounts, page = 0) {
   navigation.push({ text: `${safePage + 1}/${pageCount}`, callback_data: "menu" });
   if (safePage + 1 < pageCount) navigation.push({ text: "下一页 ➡", callback_data: `page:${safePage + 1}` });
   if (accounts.length) rows.push(navigation);
-  rows.push([{ text: "⏰ 定时任务", callback_data: "command:timers" }, { text: "❔ 帮助", callback_data: "command:help" }]);
+  rows.push([
+    { text: "📋 全部状态", callback_data: "pickpage:list:0" },
+    { text: "🔎 查询状态", callback_data: "pickpage:status:0" },
+  ]);
+  rows.push([{ text: "🎛️ 操作/定时", callback_data: "pickpage:actions:0" }]);
+  rows.push([{ text: "❔ 使用帮助", callback_data: "command:help" }]);
   return { inline_keyboard: rows };
 }
 
-function timerActionKeyboard(instanceId) {
+function instancePickerKeyboard(accounts, action, page = 0) {
+  const pageCount = Math.max(1, Math.ceil(accounts.length / MENU_PAGE_SIZE));
+  const safePage = Math.min(Math.max(page, 0), pageCount - 1);
+  const visible = accounts.slice(safePage * MENU_PAGE_SIZE, (safePage + 1) * MENU_PAGE_SIZE);
+  const rows = visible.map((account) => [{
+    text: `🖥 ${String(account.name || account.instanceId).slice(0, 40)} · ${account.region}`,
+    callback_data: `select:${action}:${account.instanceId}`,
+  }]);
+  const navigation = [];
+  if (safePage > 0) navigation.push({ text: "⬅ 上一页", callback_data: `pickpage:${action}:${safePage - 1}` });
+  navigation.push({ text: `${safePage + 1}/${pageCount}`, callback_data: `pickpage:${action}:${safePage}` });
+  if (safePage + 1 < pageCount) navigation.push({ text: "下一页 ➡", callback_data: `pickpage:${action}:${safePage + 1}` });
+  if (accounts.length) rows.push(navigation);
+  rows.push([{ text: "⬅ 返回主菜单", callback_data: "menu" }]);
+  return { inline_keyboard: rows };
+}
+
+function timerActionKeyboard(instanceId, existingTimers = []) {
   const rows = [];
   for (const time of ["08:00", "09:00", "18:00", "23:00"]) {
     rows.push([
@@ -360,7 +382,28 @@ function timerActionKeyboard(instanceId) {
       { text: `🌙 关机 ${time}`, callback_data: `timer:stop:${instanceId}:${time}` },
     ]);
   }
+  if (existingTimers.length) rows.push([{ text: `🗑 删除已有定时 (${existingTimers.length})`, callback_data: `timers-delete-menu:${instanceId}` }]);
   rows.push([{ text: "⬅ 返回实例", callback_data: `info:${instanceId}` }]);
+  return { inline_keyboard: rows };
+}
+
+function timerListKeyboard(timers, instanceId) {
+  const rows = timers.slice(0, 20).map((timer) => [{
+    text: `🗑 ${timer.action === "StartInstance" ? "开机" : "关机"} · ${timer.time}`,
+    callback_data: `delete:${timer.id}`,
+  }]);
+  if (!rows.length) rows.push([{ text: "暂无定时任务", callback_data: `timer-menu:${instanceId}` }]);
+  rows.push([{ text: "⬅ 返回定时菜单", callback_data: `timer-menu:${instanceId}` }]);
+  return { inline_keyboard: rows };
+}
+
+function timerDeleteKeyboard(timers, instanceId) {
+  const rows = timers.slice(0, 20).map((timer) => [{
+    text: `🗑 ${timer.action === "StartInstance" ? "开机" : "关机"} · ${timer.time} 北京时间`,
+    callback_data: `delete:${timer.id}`,
+  }]);
+  if (!rows.length) rows.push([{ text: "没有定时任务", callback_data: `info:${instanceId}` }]);
+  rows.push([{ text: "⬅ 返回定时菜单", callback_data: `timer-menu:${instanceId}` }]);
   return { inline_keyboard: rows };
 }
 
@@ -419,6 +462,91 @@ async function handleTelegramWebhook(request, env) {
       await answerTelegramCallback(env, callback.id, "无权限", true);
       return new Response("ok");
     }
+    if (verb === "pickpage") {
+      try {
+        const [action, pageText] = [token, subjectParts.join(":")];
+        const page = Number(pageText);
+        const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+        if (!Number.isInteger(page) || page < 0) {
+          await answerTelegramCallback(env, callback.id, "页码无效", true);
+          return new Response("ok");
+        }
+        await answerTelegramCallback(env, callback.id, "实例列表");
+        await replyToCallbackMessage(env, callback, `选择要${action === "status" ? "查询" : action === "start" ? "开机" : action === "stop" ? "关机" : action === "reboot" ? "重启" : action === "timer_start" ? "设置定时开机" : "设置定时关机"}的实例：`, instancePickerKeyboard(accounts, action, page));
+      } catch {
+        await answerTelegramCallback(env, callback.id, "无法读取实例列表", true);
+      }
+      return new Response("ok");
+    }
+    if (verb === "select") {
+      const action = token;
+      const instanceId = subjectParts.join(":");
+      const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
+      const selected = accounts.find((account) => account.instanceId === instanceId);
+      if (!selected) {
+        await answerTelegramCallback(env, callback.id, "未找到实例", true);
+        return new Response("ok");
+      }
+      if (action === "status") {
+        try {
+          const statusText = await getAccountStatusText([selected], env);
+          await answerTelegramCallback(env, callback.id, "状态已查询");
+          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env));
+        } catch {
+          await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 读取权限", true);
+        }
+        return new Response("ok");
+      }
+      if (action === "list") {
+        try {
+          const statusText = await getAccountStatusText([selected], env);
+          await answerTelegramCallback(env, callback.id, "实例信息");
+          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env));
+        } catch {
+          await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 权限", true);
+        }
+        return new Response("ok");
+      }
+      if (action === "actions") {
+        await answerTelegramCallback(env, callback.id, "选择实例");
+        await replyToCallbackMessage(env, callback, "选择要操作或设置定时的实例：", instancePickerKeyboard(accounts, "list"));
+        return new Response("ok");
+      }
+      if (action === "timers") {
+        const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
+        const result = await response.json().catch(() => ({}));
+        await answerTelegramCallback(env, callback.id, "定时任务");
+        const timers = result.timers || [];
+        await replyToCallbackMessage(env, callback, `${result.message || "无定时任务。"}\n选择添加或删除定时操作：`, timerActionKeyboard(selected.instanceId, timers));
+        return new Response("ok");
+      }
+      const command = {
+        start: "/start_instance",
+        stop: "/stop",
+        reboot: "/reboot",
+        timer_start: "/timer_start",
+        timer_stop: "/timer_stop",
+      }[action];
+      if (!command) {
+        await answerTelegramCallback(env, callback.id, "无效操作", true);
+        return new Response("ok");
+      }
+      if (action === "timer_start" || action === "timer_stop") {
+        await answerTelegramCallback(env, callback.id, "请选择每日执行时间");
+        await replyToCallbackMessage(env, callback, `⏰ ${selected.name || selected.instanceId} · 选择北京时间`, timerActionKeyboard(selected.instanceId));
+        return new Response("ok");
+      }
+      const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command, args: [instanceId] });
+      const result = await response.json().catch(() => ({}));
+      await answerTelegramCallback(env, callback.id, response.ok ? "待确认" : "未获授权", !response.ok);
+      if (result.message) {
+        const replyMarkup = result.confirmationToken
+          ? actionConfirmationKeyboard(result.confirmationToken)
+          : instanceActionKeyboard(selected, env);
+        await replyToCallbackMessage(env, callback, result.message, replyMarkup);
+      }
+      return new Response("ok");
+    }
     if (verb === "menu" || verb === "page") {
       try {
         const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
@@ -428,6 +556,29 @@ async function handleTelegramWebhook(request, env) {
       } catch {
         await answerTelegramCallback(env, callback.id, "监控配置尚未就绪", true);
       }
+      return new Response("ok");
+    }
+    if (verb === "timers-delete-menu") {
+      const instanceId = token;
+      const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
+      const result = await response.json().catch(() => ({}));
+      const timers = (result.timers || []).filter((timer) => timer.instanceId === instanceId);
+      await answerTelegramCallback(env, callback.id, "选择要删除的定时任务");
+      await replyToCallbackMessage(env, callback, "🗑 选择要删除的每日定时任务：", timerListKeyboard(timers, instanceId));
+      return new Response("ok");
+    }
+    if (verb === "delete") {
+      const timerId = token;
+      const coordinatorId = env.MONITOR_COORDINATOR.idFromName("huzf-aliyun-monitor");
+      const coordinator = env.MONITOR_COORDINATOR.get(coordinatorId);
+      const response = await coordinator.fetch("https://monitor.internal/delete-timer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId: actorId, timerId }),
+      });
+      const result = await response.json().catch(() => ({}));
+      await answerTelegramCallback(env, callback.id, response.ok ? "定时任务已删除" : "删除失败", !response.ok);
+      await replyToCallbackMessage(env, callback, result.message || "删除结果未知。");
       return new Response("ok");
     }
     if (verb === "timer-menu") {
@@ -465,7 +616,7 @@ async function handleTelegramWebhook(request, env) {
         const response = await workerInternalCall(env, "/telegram-command", { userId: actorId, chatId, command: "/timers", args: [] });
         const result = await response.json().catch(() => ({}));
         await answerTelegramCallback(env, callback.id, "定时任务");
-        await sendTelegramToChat(env, chatId, result.message || "查询定时任务失败。");
+        await replyToCallbackMessage(env, callback, result.message || "查询定时任务失败。", timerListKeyboard(result.timers || [], ""));
         return new Response("ok");
       }
       await answerTelegramCallback(env, callback.id, "无效按钮", true);
@@ -544,7 +695,10 @@ async function handleTelegramWebhook(request, env) {
         const selected = command === "/status" && requested
           ? accounts.filter((account) => account.instanceId === requested || account.name === requested)
           : accounts;
-        if (command === "/status" && requested && !selected.length) {
+        if (command === "/status" && !requested) {
+          reply = "📋 选择要查询的 ECS 实例：";
+          replyMarkup = instancePickerKeyboard(accounts, "status");
+        } else if (command === "/status" && !selected.length) {
           reply = "未找到实例。发 /status 查看全部实例，或使用 /status <实例名或ID> 查询单台。";
         } else {
           reply = await getAccountStatusText(selected, env);
@@ -720,6 +874,7 @@ export class MonitorCoordinator {
     if (request.method !== "POST") return new Response("Not found", { status: 404 });
     const path = new URL(request.url).pathname;
     const handler = path === "/telegram-command" ? () => this.handleTelegramCommand(request)
+      : path === "/delete-timer" ? () => this.deleteTimer(request)
       : path === "/confirm-action" ? () => this.confirmAction(request)
       : path === "/cancel-action" ? () => this.cancelAction(request)
       : path === "/run" ? () => this.run()
@@ -753,7 +908,11 @@ export class MonitorCoordinator {
         const text = visible.length
           ? `每日定时任务：\n${visible.map((timer) => `- ${timer.action === "StartInstance" ? "开机" : "关机"} ${timer.instanceId} @ ${timer.time} 北京时间`).join("\n")}`
           : "没有已配置的每日定时任务。";
-        return Response.json({ ok: true, message: text });
+        return Response.json({
+          ok: true,
+          message: text,
+          timers: visible.map(({ id, instanceId, action, time }) => ({ id, instanceId, action, time })),
+        });
       }
 
       const verb = command === "/start_instance" ? "StartInstance"
@@ -820,6 +979,15 @@ export class MonitorCoordinator {
     return { token };
   }
 
+  async deleteTimer(request) {
+    const { timerId, userId } = await request.json();
+    const timers = (await this.ctx.storage.get("dailyTimers")) || [];
+    const target = timers.find((timer) => timer.id === timerId && timer.userId === String(userId));
+    if (!target) return Response.json({ ok: false, message: "未找到该定时任务或无权删除。" }, { status: 404 });
+    await this.ctx.storage.put("dailyTimers", timers.filter((timer) => timer.id !== timerId));
+    return Response.json({ ok: true, message: `${target.action === "StartInstance" ? "开机" : "关机"}定时任务 ${target.time} 已删除。` });
+  }
+
   async cancelAction(request) {
     const { token, userId } = await request.json();
     const pending = (await this.ctx.storage.get("pendingActions")) || {};
@@ -851,11 +1019,10 @@ export class MonitorCoordinator {
 
       if (entry.type === "add_timer") {
         const timers = (await this.ctx.storage.get("dailyTimers")) || [];
-        if (timers.some((timer) => timer.key === entry.key)) return Response.json({ ok: false, message: "该每日定时任务已存在。" }, { status: 409 });
-        if (timers.some((timer) => timer.instanceId === entry.instanceId && timer.action === entry.action)) {
+        if (timers.some((timer) => timer.instanceId === entry.instanceId && timer.action === entry.action && timer.userId === entry.userId)) {
           return Response.json({ ok: false, message: "每台实例每种操作仅允许配置一个每日时间，请先删除旧任务。" }, { status: 409 });
         }
-        timers.push({ key: entry.key, userId: entry.userId, chatId: entry.chatId, instanceId: entry.instanceId, action: entry.action, time: entry.timeText, lastRunDate: null });
+        timers.push({ id: crypto.randomUUID().replaceAll("-", ""), key: entry.key, userId: entry.userId, chatId: entry.chatId, instanceId: entry.instanceId, action: entry.action, time: entry.timeText, lastRunDate: null });
         await this.ctx.storage.put("dailyTimers", timers);
         return Response.json({ ok: true, message: `每日定时任务已添加：${entry.timeText} 北京时间。` });
       }

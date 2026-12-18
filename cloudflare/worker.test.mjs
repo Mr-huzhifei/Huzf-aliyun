@@ -230,6 +230,39 @@ test("Telegram webhook validates its secret and replies to start commands", asyn
   }
 });
 
+test("inline timer delete button removes only the requesting admin's task", async () => {
+  const originalFetch = globalThis.fetch;
+  const telegramMessages = [];
+  const data = new Map([["dailyTimers", [
+    { id: "timer-admin-1", key: "one", userId: "1001", instanceId: account.instanceId, action: "StopInstance", time: "23:00" },
+    { id: "timer-admin-2", key: "two", userId: "2002", instanceId: account.instanceId, action: "StopInstance", time: "23:00" },
+  ]]]);
+  const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
+  const env = {
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_WEBHOOK_SECRET: "test-hook-secret",
+    TELEGRAM_ADMIN_IDS: "[\"1001\"]",
+    MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: (url, init) => new MonitorCoordinator(ctx, {}).fetch(new Request(url, init)) }) },
+  };
+  globalThis.fetch = async (url, init) => {
+    telegramMessages.push({ url: String(url), body: JSON.parse(init.body) });
+    return Response.json({ ok: true });
+  };
+  try {
+    const response = await worker.fetch(new Request("https://worker.test/telegram", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+      body: JSON.stringify({ callback_query: { id: "delete-click", from: { id: 1001 }, data: "delete:timer-admin-1", message: { chat: { id: 1001, type: "private" }, message_id: 99 } } }),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(data.get("dailyTimers").length, 1);
+    assert.equal(data.get("dailyTimers")[0].userId, "2002");
+    assert.ok(telegramMessages.some((entry) => /已删除/.test(entry.body.text)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("/start sends instance buttons and menu callback returns main menu", async () => {
   const originalFetch = globalThis.fetch;
   const sent = [];
@@ -285,15 +318,46 @@ test("Telegram list command is restricted to admins and returns live instance in
     assert.match(sent[1].text, /test-instance/);
 
     assert.equal((await worker.fetch(createRequest(1001, "/status"), env)).status, 200);
-    assert.match(sent[2].text, /test-instance/);
-    assert.match(sent[2].text, /Running/);
-    assert.match(sent[1].text, /Running/);
-    assert.match(sent[1].text, /2\.25 \/ 10\.00 GB/);
-    assert.match(sent[1].text, /10\.00 GB/);
+    assert.match(sent[2].text, /选择要查询/);
+    assert.equal(sent[2].reply_markup.inline_keyboard[0][0].callback_data, "select:status:i-test123");
 
     assert.equal((await worker.fetch(createRequest(1001, "/status i-test123"), env)).status, 200);
     assert.match(sent[3].text, /203\.0\.113\.9/);
     assert.match(sent[3].text, /2C4G/);
+    assert.match(sent[3].text, /🟩🟩/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("status instance-picker button returns live information and instance actions", async () => {
+  const originalFetch = globalThis.fetch;
+  const messages = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.telegram.org")) {
+      messages.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
+    return mockAlibabaFetch()(url, init);
+  };
+  const env = {
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_WEBHOOK_SECRET: "test-hook-secret",
+    TELEGRAM_ADMIN_IDS: "[\"1001\"]",
+    ALIYUN_ACCOUNTS: JSON.stringify([account]),
+    MONITOR_COORDINATOR: { idFromName: (name) => name, get: () => ({ fetch: (url, init) => globalThis.fetch(url, init) }) },
+  };
+  try {
+    const response = await worker.fetch(new Request("https://worker.test/telegram", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": "test-hook-secret" },
+      body: JSON.stringify({ callback_query: { id: "select-status", from: { id: 1001 }, data: "select:status:i-test123", message: { chat: { id: 1001 }, message_id: 7 } } }),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].callback_query_id, "select-status");
+    assert.match(messages[1].text, /test-instance/);
+    assert.ok(messages[1].reply_markup.inline_keyboard.some((row) => row.some((button) => button.text.includes("刷新状态"))));
   } finally {
     globalThis.fetch = originalFetch;
   }
