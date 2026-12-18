@@ -246,13 +246,17 @@ test("Telegram list command is restricted to admins and returns live instance in
     assert.match(sent[0].text, /无权限/);
     assert.equal((await worker.fetch(createRequest(1001), env)).status, 200);
     assert.match(sent[1].text, /test-instance/);
+
+    assert.equal((await worker.fetch(createRequest(1001, "/status"), env)).status, 200);
+    assert.match(sent[2].text, /test-instance/);
+    assert.match(sent[2].text, /Running/);
     assert.match(sent[1].text, /Running/);
     assert.match(sent[1].text, /2\.25 GB/);
     assert.match(sent[1].text, /10\.00 GB/);
 
     assert.equal((await worker.fetch(createRequest(1001, "/status i-test123"), env)).status, 200);
-    assert.match(sent[2].text, /公网 IP: 203\.0\.113\.9/);
-    assert.match(sent[2].text, /2C4G/);
+    assert.match(sent[3].text, /公网 IP: 203\.0\.113\.9/);
+    assert.match(sent[3].text, /2C4G/);
   } finally {
     globalThis.fetch = originalFetch;
   }

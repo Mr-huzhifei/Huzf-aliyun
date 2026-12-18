@@ -357,7 +357,7 @@ async function handleTelegramWebhook(request, env) {
   let replyMarkup;
 
   if (command === "/start" || command === "/help" || command === "/menu") {
-    reply = "阿里云监控机器人在线。\n查询：/list、/status <实例名或ID>。\n操作：/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>（均需点击确认）。\n定时：/timers、/timer_start <实例名或ID> <HH:MM>、/timer_stop <实例名或ID> <HH:MM>、/timer_delete <实例名或ID> <start|stop> <HH:MM>（北京时间每日重复）。\n开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true。";
+    reply = "阿里云监控机器人在线。\n查询：/list、/status（全部实例）、/status <实例名或ID>（单台实例）。\n操作：/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>（均需点击确认）。\n定时：/timers、/timer_start <实例名或ID> <HH:MM>、/timer_stop <实例名或ID> <HH:MM>、/timer_delete <实例名或ID> <start|stop> <HH:MM>（北京时间每日重复）。\n开关机还需逐实例授权和 ENABLE_ECS_ACTIONS=true。";
   } else if (command === "/list" || command === "/status") {
     if (!admins.has(userId)) {
       reply = "无权限：此命令仅限配置的管理员使用。";
@@ -365,11 +365,11 @@ async function handleTelegramWebhook(request, env) {
       try {
         const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
         const requested = parts.slice(1).join(" ").trim();
-        const selected = command === "/status"
+        const selected = command === "/status" && requested
           ? accounts.filter((account) => account.instanceId === requested || account.name === requested)
           : accounts;
-        if (command === "/status" && !selected.length) {
-          reply = "未找到实例。用法：/status <实例名或ID>";
+        if (command === "/status" && requested && !selected.length) {
+          reply = "未找到实例。发 /status 查看全部实例，或使用 /status <实例名或ID> 查询单台。";
         } else {
           reply = await getAccountStatusText(selected, env);
         }
