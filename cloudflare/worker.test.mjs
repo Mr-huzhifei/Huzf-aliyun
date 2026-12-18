@@ -251,7 +251,7 @@ test("/start sends instance buttons and menu callback returns main menu", async 
     assert.equal(sent[0].reply_markup.inline_keyboard[0][0].callback_data, `info:${account.instanceId}`);
     await worker.fetch(request({ callback_query: { id: "menu-callback", from: { id: 1001 }, data: "menu", message: { chat: { id: 1001 } } } }), env);
     assert.equal(callbackAnswers.length, 1);
-    assert.match(sent[1].text, /选择实例查看状态/);
+    assert.match(sent[1].text, /选择实例查看实时状态/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -288,11 +288,11 @@ test("Telegram list command is restricted to admins and returns live instance in
     assert.match(sent[2].text, /test-instance/);
     assert.match(sent[2].text, /Running/);
     assert.match(sent[1].text, /Running/);
-    assert.match(sent[1].text, /2\.25 GB/);
+    assert.match(sent[1].text, /2\.25 \/ 10\.00 GB/);
     assert.match(sent[1].text, /10\.00 GB/);
 
     assert.equal((await worker.fetch(createRequest(1001, "/status i-test123"), env)).status, 200);
-    assert.match(sent[3].text, /公网 IP: 203\.0\.113\.9/);
+    assert.match(sent[3].text, /203\.0\.113\.9/);
     assert.match(sent[3].text, /2C4G/);
   } finally {
     globalThis.fetch = originalFetch;
