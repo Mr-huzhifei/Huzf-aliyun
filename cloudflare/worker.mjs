@@ -374,7 +374,7 @@ function instanceActionKeyboard(account, env) {
       { text: "🔁 重启", callback_data: `op:reboot:${account.instanceId}` },
     ]);
   }
-  rows.push([{ text: "⏰ 定时任务", callback_data: `timer-menu:${account.instanceId}` }]);
+  if (canControl) rows.push([{ text: "⏰ 定时任务", callback_data: `timer-menu:${account.instanceId}` }]);
   rows.push([{ text: "⬅ 返回实例列表", callback_data: "menu" }]);
   return { inline_keyboard: rows };
 }
