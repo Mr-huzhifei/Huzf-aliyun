@@ -116,10 +116,15 @@ test("Coordinator records state and reports failure when an account API fails", 
   }
 });
 
-test("Coordinator defaults to dry-run and never calls Start/Stop APIs", async () => {
+test("Coordinator sends a five-minute information report while keeping actions in dry-run", async () => {
   const originalFetch = globalThis.fetch;
   const actions = [];
+  const telegramMessages = [];
   globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.telegram.org")) {
+      telegramMessages.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
     const form = new URLSearchParams(init.body);
     const action = form.get("Action");
     actions.push(action);
@@ -134,12 +139,17 @@ test("Coordinator defaults to dry-run and never calls Start/Stop APIs", async ()
 
   const data = new Map();
   const ctx = { storage: { get: async (key) => data.get(key), put: async (key, value) => data.set(key, structuredClone(value)) } };
-  const env = { ALIYUN_ACCOUNTS: JSON.stringify([account]) };
+  const env = { ALIYUN_ACCOUNTS: JSON.stringify([account]), TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "1001" };
   try {
     const coordinator = new MonitorCoordinator(ctx, env);
     const response = await coordinator.fetch(new Request("https://monitor.internal/run", { method: "POST" }));
     const result = await response.json();
     assert.equal(result.results[0].action, "dry-run-stop");
+    const statusReport = telegramMessages.find((entry) => entry.text.includes("ECS 每 5 分钟运行报告"));
+    assert.ok(statusReport);
+    assert.match(statusReport.text, /Running/);
+    assert.match(statusReport.text, /11\.00 \/ 10\.00 GB/);
+    assert.match(statusReport.text, /自动动作关闭/);
     assert.deepEqual(actions.sort(), ["DescribeInstances", "DescribeInstances", "ListCdtInternetTraffic"]);
   } finally {
     globalThis.fetch = originalFetch;

@@ -1,6 +1,6 @@
 # Cloudflare Workers monitor (separate from the server version)
 
-This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The example configuration defaults to dry-run. The deployed account is configured for 180 GB CDT account-aggregate threshold stop and low-traffic auto-start on the configured Hong Kong ECS. This account has one discovered ECS, but CDT `TrafficDetails` may include EIP/CBWP usage and is not a per-ECS-only counter. Production action flags live only in Cloudflare Secrets, not in this repository.
+This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. Every five-minute monitor check sends an instance status report to the configured Telegram chat. The example configuration defaults to dry-run. The deployed account is configured for 180 GB CDT account-aggregate threshold stop and low-traffic auto-start on the configured Hong Kong ECS. This account has one discovered ECS, but CDT `TrafficDetails` may include EIP/CBWP usage and is not a per-ECS-only counter. Production action flags live only in Cloudflare Secrets, not in this repository.
 
 ## Important safety and API scope
 

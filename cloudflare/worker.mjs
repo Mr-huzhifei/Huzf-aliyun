@@ -215,6 +215,28 @@ async function sendTelegram(env, text) {
   return sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, text);
 }
 
+async function editTelegramMessage(env, chatId, messageId, text, replyMarkup = undefined) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId || !messageId) return false;
+  const body = { chat_id: chatId, message_id: messageId, text };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.ok) throw new Error(`Telegram edit failed (HTTP ${response.status})`);
+  return true;
+}
+
+async function replyToCallbackMessage(env, callback, text, replyMarkup = undefined) {
+  const chatId = String(callback?.message?.chat?.id || "");
+  const messageId = callback?.message?.message_id;
+  if (chatId && messageId) return editTelegramMessage(env, chatId, messageId, text, replyMarkup);
+  return sendTelegramToChat(env, chatId, text, replyMarkup);
+}
+
 function constantTimeEqual(left, right) {
   const encoder = new TextEncoder();
   const a = encoder.encode(String(left));
@@ -519,13 +541,16 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
   const instanceId = account.instanceId;
   const name = account.name || instanceId;
   const record = instanceState(state, instanceId);
-  const [trafficGb, status] = await Promise.all([trafficPromise, queryInstanceStatus(account)]);
-  if (!status) throw new Error(`ECS instance not found: ${instanceId}`);
+  const [trafficGb, instanceInfo] = await Promise.all([trafficPromise, queryInstanceInfo(account)]);
+  if (!instanceInfo) throw new Error(`ECS instance not found: ${instanceId}`);
+  const status = instanceInfo.status;
 
   record.checkFailures = 0;
   const limit = Number(account.trafficLimit);
   const overLimit = trafficGb >= limit;
   const actionsEnabled = account.enableActions === true && account.trafficScopeConfirmed === true && env.ENABLE_ECS_ACTIONS === "true";
+  let result;
+  let thresholdNotice;
 
   if (overLimit && status === "Running") {
     if (!actionsEnabled) {
@@ -538,25 +563,26 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
         `流量已超限，但当前为仅监控模式，未关机\n实例: ${name}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB`,
         nowSeconds,
       );
-      return { instanceId, status, trafficGb, action: "dry-run-stop" };
+      result = { instanceId, status, trafficGb, action: "dry-run-stop" };
+      thresholdNotice = "超限；仅监控，未关机";
+    } else if (nowSeconds - Number(record.lastStopAction || 0) < STOP_REQUEST_COOLDOWN_SECONDS) {
+      result = { instanceId, status, trafficGb, action: "stop-cooldown" };
+      thresholdNotice = "超限；关机请求冷却中";
+    } else {
+      await changeInstanceState(account, "StopInstance");
+      record.lastStopAction = nowSeconds;
+      await notifyWithCooldown(
+        env,
+        record,
+        "lastOverLimitAlert",
+        OVERLIMIT_ALERT_COOLDOWN_SECONDS,
+        `流量超限关机请求已提交\n实例: ${name}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB\n请确认 ECS 状态已停止。`,
+        nowSeconds,
+      );
+      result = { instanceId, status, trafficGb, action: "stop-requested" };
+      thresholdNotice = "超限；已提交关机请求";
     }
-    if (nowSeconds - Number(record.lastStopAction || 0) < STOP_REQUEST_COOLDOWN_SECONDS) {
-      return { instanceId, status, trafficGb, action: "stop-cooldown" };
-    }
-    await changeInstanceState(account, "StopInstance");
-    record.lastStopAction = nowSeconds;
-    await notifyWithCooldown(
-      env,
-      record,
-      "lastOverLimitAlert",
-      OVERLIMIT_ALERT_COOLDOWN_SECONDS,
-      `流量超限关机请求已提交\n实例: ${name}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB\n请确认 ECS 状态已停止。`,
-      nowSeconds,
-    );
-    return { instanceId, status, trafficGb, action: "stop-requested" };
-  }
-
-  if (overLimit && status !== "Stopped") {
+  } else if (overLimit && status !== "Stopped") {
     const sent = await notifyWithCooldown(
       env,
       record,
@@ -565,42 +591,61 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
       `流量已超限但尚未确认关机\n实例: ${name}\n状态: ${status}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB`,
       nowSeconds,
     );
-    return { instanceId, status, trafficGb, action: "stop-unconfirmed", notified: sent };
-  }
-
-  if (!overLimit && status === "Stopped") {
+    result = { instanceId, status, trafficGb, action: "stop-unconfirmed", notified: sent };
+    thresholdNotice = `超限；状态 ${status}，未确认关机`;
+  } else if (!overLimit && status === "Stopped") {
     const startActionsEnabled = actionsEnabled && account.enableStartActions === true;
     if (!startActionsEnabled) {
       console.log(JSON.stringify({ event: "dry_run_start", instanceId, trafficGb, limit }));
-      return { instanceId, status, trafficGb, action: "dry-run-start" };
+      result = { instanceId, status, trafficGb, action: "dry-run-start" };
+    } else if (nowSeconds - Number(record.lastStartAction || 0) < START_REQUEST_COOLDOWN_SECONDS) {
+      result = { instanceId, status, trafficGb, action: "start-cooldown" };
+    } else {
+      await changeInstanceState(account, "StartInstance");
+      record.lastStartAction = nowSeconds;
+      await notifyWithCooldown(
+        env,
+        record,
+        "lastStartAlert",
+        DEFAULT_ALERT_COOLDOWN_SECONDS,
+        `ECS 开机请求已提交\n实例: ${name}\n当前流量: ${trafficGb.toFixed(2)} GB`,
+        nowSeconds,
+      );
+      result = { instanceId, status, trafficGb, action: "start-requested" };
+      thresholdNotice = "低于阈值；已提交开机请求";
     }
-    if (nowSeconds - Number(record.lastStartAction || 0) < START_REQUEST_COOLDOWN_SECONDS) {
-      return { instanceId, status, trafficGb, action: "start-cooldown" };
+  } else {
+    result = { instanceId, status, trafficGb, action: "none" };
+    if (overLimit && status === "Stopped") {
+      thresholdNotice = "超限；实例已停止";
+      await notifyWithCooldown(
+        env,
+        record,
+        "lastOverLimitAlert",
+        OVERLIMIT_ALERT_COOLDOWN_SECONDS,
+        `流量超限，实例已停止\n实例: ${name}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB`,
+        nowSeconds,
+      );
     }
-    await changeInstanceState(account, "StartInstance");
-    record.lastStartAction = nowSeconds;
-    await notifyWithCooldown(
-      env,
-      record,
-      "lastStartAlert",
-      DEFAULT_ALERT_COOLDOWN_SECONDS,
-      `ECS 开机请求已提交\n实例: ${name}\n当前流量: ${trafficGb.toFixed(2)} GB`,
-      nowSeconds,
-    );
-    return { instanceId, status, trafficGb, action: "start-requested" };
   }
 
-  if (overLimit && status === "Stopped") {
-    await notifyWithCooldown(
-      env,
-      record,
-      "lastOverLimitAlert",
-      OVERLIMIT_ALERT_COOLDOWN_SECONDS,
-      `流量超限，实例已停止\n实例: ${name}\n流量: ${trafficGb.toFixed(2)} GB / ${limit} GB`,
-      nowSeconds,
-    );
-  }
-  return { instanceId, status, trafficGb, action: "none" };
+  const usagePercent = limit > 0 ? (trafficGb / limit) * 100 : 0;
+  const actionMode = actionsEnabled ? "自动动作已启用" : "自动动作关闭";
+  const report = (
+    `📊 ECS 每 5 分钟运行报告\n`
+    + `实例: ${name}\n`
+    + `区域: ${account.region}\n`
+    + `状态: ${status}\n`
+    + `规格: ${instanceInfo.spec}\n`
+    + `公网 IP: ${instanceInfo.publicIp}\n`
+    + `CDT 本月流量（该 AK 汇总）: ${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB (${usagePercent.toFixed(1)}%)\n`
+    + `结果: ${thresholdNotice || "正常"}\n`
+    + `策略: ${actionMode}`
+  );
+  await sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, report).catch((error) => {
+    console.error("Scheduled status report failed:", error instanceof Error ? error.message : "unknown error");
+  });
+  return result;
 }
 
 export class MonitorCoordinator {
