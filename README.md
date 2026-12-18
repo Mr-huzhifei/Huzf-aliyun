@@ -130,7 +130,7 @@ bash ./install.sh
 
 ### ☁️ Cloudflare Worker 无服务器监控（独立版本）
 
-`cloudflare/` 是独立的 Cloudflare Workers 版本，不替换服务器上的 Python 监控、日报或 Bot。它使用每分钟 Cron 调度：每日定时操作每分钟检查，流量监控每 5 分钟执行；Durable Object 保存巡检和定时状态。Telegram 支持 `/list`、`/status <实例名或ID>` 查看实时状态、规格、IP 和 CDT 本月用量（该 AccessKey 汇总）。还实现了 `/start_instance`、确认式 `/stop`、`/reboot`、`/timers` 和每日定时开关机；手动操作默认受账号级 `enableControlActions=false` 与全局 `ENABLE_ECS_ACTIONS` 关闭。
+`cloudflare/` 是独立的 Cloudflare Workers 版本，不替换服务器上的 Python 监控、日报或 Bot。它使用每分钟 Cron 调度：每日定时操作每分钟检查，流量监控每 5 分钟执行；Durable Object 保存巡检和定时状态。Telegram 支持 `/list`、`/status <实例名或ID>` 查看实时状态、规格、IP 和 CDT 本月用量（该 AccessKey 汇总），以及 `/start_instance`、确认式 `/stop`、`/reboot`、`/timers` 和每日定时开关机。当前 Worker 已对配置实例启用自动超限关机和低流量自动开机，阈值为 180 GB；这是账号级 CDT 汇总流量阈值，可能包含 EIP/CBWP 产品用量，不是纯 ECS 单实例统计。
 
 ```bash
 cd cloudflare
@@ -140,7 +140,7 @@ npx wrangler login
 npx wrangler deploy
 ```
 
-部署前请阅读 [`cloudflare/README.md`](cloudflare/README.md)，并使用 `wrangler secret put` 配置 RAM AK/SK。手动 ECS 控制需要账号级 `enableControlActions=true`、全局 `ENABLE_ECS_ACTIONS=true`，以及对应的 ECS 写权限；每次还要在 Telegram 点击确认。开机仅允许对已停止的实例执行，并需显式确认。流量阈值自动止损是单独功能，需要 `enableActions=true`、`trafficScopeConfirmed=true`，仅在确认 CDT 返回范围和单位后启用。所有动作开关默认关闭。
+部署前请阅读 [`cloudflare/README.md`](cloudflare/README.md)。手动 ECS 控制需要账号级 `enableControlActions=true`、全局 `ENABLE_ECS_ACTIONS=true` 和相应 ECS 写权限；每次操作要在 Telegram 点击确认。当前 Cloudflare 实例已开启 180 GB CDT 账号汇总阈值自动关机及低流量自动开机；CDT 汇总可能包含 EIP/CBWP 用量，并非单 ECS 实例专属流量。若不接受此流量口径，请关闭账号 Secret 中的 `enableActions` 和 `enableStartActions`。Python 服务器版本的配置和运行方式不受影响。
 
 ---
 

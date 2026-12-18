@@ -1,12 +1,12 @@
 # Cloudflare Workers monitor (separate from the server version)
 
-This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The default configuration is **dry-run**: it queries traffic and ECS status, emits a log and (if configured) a Telegram alert, but does not start or stop ECS instances.
+This is an independent scheduled monitor. It does not replace or change the Python scripts in `src/` and does not deploy to the ECS host. The example configuration defaults to dry-run. The deployed account is explicitly configured for 180 GB CDT account-aggregate threshold stop and low-traffic auto-start on the configured Hong Kong ECS; production flags live only in Cloudflare Secrets, not in this repository. CDT `TrafficDetails` includes account-level product usage such as EIP/CBWP, so this threshold is not a per-ECS-only counter.
 
 ## Important safety and API scope
 
 - `ListCdtInternetTraffic` returns CDT usage for the supplied time range. This implementation currently sums the returned `TrafficDetails` and uses that value against each account entry's `trafficLimit`. Confirm the API's aggregation scope and units against the [official API reference](https://help.aliyun.com/zh/cdt/developer-reference/api-cdt-2021-08-13-listcdtinternettraffic) and a read-only test before enabling any ECS actions. The code intentionally requires both `enableActions: true` and `trafficScopeConfirmed: true` for an account, plus the global `ENABLE_ECS_ACTIONS=true` switch.
 - Keep those action flags off until you verify which traffic dimension the API returns, set an account-appropriate threshold, grant narrowly scoped RAM permissions, and test on a non-production instance.
-- The traffic query uses current 北京时间 month bounds. Confirm the API accepts this range and whether its reporting window/units match the old monitor's threshold semantics.
+- The traffic query uses the current UTC calendar month bounds. CDT details are account-level and may include products such as EIP/CBWP; they are not proven to be per-ECS usage. The configured 180 GB value is compared to this AK-level aggregate.
 - Each account entry includes AK/SK in the `ALIYUN_ACCOUNTS` secret. Use a dedicated RAM user and rotated credentials; never commit credentials or put them in this folder.
 - Durable Object storage serializes monitor runs and stores cooldown/failure state. A state storage migration or deleting the Durable Object can reset cooldown history.
 - Telegram webhook commands: admin-only `/list` and `/status <instance name or ID>` query live ECS status/spec/IP and CDT AK-level monthly traffic. `/start_instance`, `/stop`, `/reboot`, `/timers`, `/timer_start`, `/timer_stop`, and `/timer_delete` follow the root README. Instance actions require inline confirmation. Configure `TELEGRAM_ADMIN_IDS` for all admin commands. Manual controls/timers require account `enableControlActions: true` and global `ENABLE_ECS_ACTIONS=true`; start is restricted to Stopped instances. Automatic traffic-based stop/start uses separate `enableActions` and `enableStartActions` flags.
@@ -59,7 +59,7 @@ Wrangler prompts for each value. Telegram secrets are optional; without alert to
 
 ## Deploy
 
-The Worker name was initially bootstrapped using `wrangler.bootstrap.toml`. The active deployment uses `wrangler.toml`, runs the monitor Cron every five minutes, and handles Telegram webhook commands. ECS actions remain disabled by the account configuration.
+The Worker was initially bootstrapped using `wrangler.bootstrap.toml`. The active deployment uses `wrangler.toml`, runs a one-minute Cron (monitor every five minutes; daily timers every minute), and handles Telegram webhook commands. The configured production account has opted into a 180 GB CDT AK-aggregate stop and low-traffic start; these flags are kept in Cloudflare Secrets, not this repository.
 
 After rotated RAM credentials are stored as secrets, deploy the scheduled monitor from this directory:
 
