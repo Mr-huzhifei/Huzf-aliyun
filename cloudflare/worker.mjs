@@ -196,10 +196,11 @@ async function changeInstanceState(account, action) {
   });
 }
 
-async function sendTelegramToChat(env, chatId, text, replyMarkup = undefined) {
+async function sendTelegramToChat(env, chatId, text, replyMarkup = undefined, parseMode = undefined) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
   const body = { chat_id: chatId, text };
   if (replyMarkup) body.reply_markup = replyMarkup;
+  if (parseMode) body.parse_mode = parseMode;
   const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -215,10 +216,11 @@ async function sendTelegram(env, text) {
   return sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, text);
 }
 
-async function editTelegramMessage(env, chatId, messageId, text, replyMarkup = undefined) {
+async function editTelegramMessage(env, chatId, messageId, text, replyMarkup = undefined, parseMode = undefined) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId || !messageId) return false;
   const body = { chat_id: chatId, message_id: messageId, text };
   if (replyMarkup) body.reply_markup = replyMarkup;
+  if (parseMode) body.parse_mode = parseMode;
   const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -230,11 +232,11 @@ async function editTelegramMessage(env, chatId, messageId, text, replyMarkup = u
   return true;
 }
 
-async function replyToCallbackMessage(env, callback, text, replyMarkup = undefined) {
+async function replyToCallbackMessage(env, callback, text, replyMarkup = undefined, parseMode = undefined) {
   const chatId = String(callback?.message?.chat?.id || "");
   const messageId = callback?.message?.message_id;
-  if (chatId && messageId) return editTelegramMessage(env, chatId, messageId, text, replyMarkup);
-  return sendTelegramToChat(env, chatId, text, replyMarkup);
+  if (chatId && messageId) return editTelegramMessage(env, chatId, messageId, text, replyMarkup, parseMode);
+  return sendTelegramToChat(env, chatId, text, replyMarkup, parseMode);
 }
 
 function constantTimeEqual(left, right) {
@@ -268,28 +270,32 @@ function trafficMeter(trafficGb, limitGb, segments = 8) {
 }
 
 export function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
-  const name = account.name || account.instanceId;
+  const escapeHtml = (value) => String(value).replace(/[&<>]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[character]);
+  const name = escapeHtml(account.name || account.instanceId);
   const limit = Number(account.trafficLimit);
   const percent = limit > 0 ? (trafficGb / limit) * 100 : 0;
   const manualControls = account.enableControlActions === true && env.ENABLE_ECS_ACTIONS === "true";
   const autoStop = account.enableActions === true && account.trafficScopeConfirmed === true && env.ENABLE_ECS_ACTIONS === "true";
   const autoStart = autoStop && account.enableStartActions === true;
   const paused = account.paused || account.disabled;
-  const actionState = [
-    `${autoStop ? "🟢" : "⚪"} 自动止损 ${autoStop ? "开启" : "关闭"}`,
-    `${autoStart ? "🟢" : "⚪"} 自动恢复 ${autoStart ? "开启" : "关闭"}`,
-    `${manualControls ? "🟢" : "⚪"} 手动控制 ${manualControls ? "开启" : "关闭"}`,
-  ].join("  │  ");
+  const statusName = ({ Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中" })[instanceInfo.status] || escapeHtml(instanceInfo.status);
+  const bar = trafficMeter(trafficGb, limit);
+  const policy = [
+    `${autoStop ? "🟢 自动关机" : "⚪ 自动关机"}`,
+    `${autoStart ? "🟢 自动开机" : "⚪ 自动开机"}`,
+    `${manualControls ? "🟢 手动控制" : "⚪ 手动控制"}`,
+  ].join("   ");
   return [
-    `📡 ${name}`,
-    `${statusBadge(instanceInfo.status)} ${instanceInfo.status}${paused ? " · ⏸ 已暂停" : ""}`,
-    `🧩 ${instanceInfo.spec}   🌐 ${instanceInfo.publicIp}`,
-    "━━━━━━━━━━━━━━━━━━",
-    "📈 CDT 本月（该 AK 汇总）",
-    `${trafficMeter(trafficGb, limit)} ${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB · ${percent.toFixed(1)}%`,
-    "━━━━━━━━━━━━━━━━━━",
-    actionState,
-    `🆔 ${account.instanceId}`,
+    `╭ <b>🖥 ${name}</b>`,
+    `│ ${statusBadge(instanceInfo.status)} <b>${statusName}</b>${paused ? " · ⏸ 已暂停" : ""}`,
+    `│ 🧩 ${escapeHtml(instanceInfo.spec)}     🌐 <code>${escapeHtml(instanceInfo.publicIp)}</code>`,
+    `├──────────────────`,
+    `│ 📊 <b>CDT 本月用量</b>（AccessKey 汇总）`,
+    `│ <code>${bar}</code>  <b>${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB</b>`,
+    `│ ${percent.toFixed(1)}% 已用`,
+    `├──────────────────`,
+    `│ ${policy}`,
+    `╰ 🆔 <code>${escapeHtml(account.instanceId)}</code>`,
   ].join("\n");
 }
 
@@ -397,16 +403,6 @@ function timerListKeyboard(timers, instanceId) {
   return { inline_keyboard: rows };
 }
 
-function timerDeleteKeyboard(timers, instanceId) {
-  const rows = timers.slice(0, 20).map((timer) => [{
-    text: `🗑 ${timer.action === "StartInstance" ? "开机" : "关机"} · ${timer.time} 北京时间`,
-    callback_data: `delete:${timer.id}`,
-  }]);
-  if (!rows.length) rows.push([{ text: "没有定时任务", callback_data: `info:${instanceId}` }]);
-  rows.push([{ text: "⬅ 返回定时菜单", callback_data: `timer-menu:${instanceId}` }]);
-  return { inline_keyboard: rows };
-}
-
 function instanceActionKeyboard(account, env) {
   const canControl = account.enableControlActions === true && env.ENABLE_ECS_ACTIONS === "true";
   const rows = [[{ text: "🔄 刷新状态", callback_data: `info:${account.instanceId}` }]];
@@ -418,7 +414,11 @@ function instanceActionKeyboard(account, env) {
     ]);
   }
   if (canControl) rows.push([{ text: "⏰ 定时任务", callback_data: `timer-menu:${account.instanceId}` }]);
-  rows.push([{ text: "⬅ 返回实例列表", callback_data: "menu" }]);
+  rows.push([
+    { text: "📋 全部实例", callback_data: "pickpage:list:0" },
+    { text: "🔎 选择查询", callback_data: "pickpage:status:0" },
+  ]);
+  rows.push([{ text: "🏠 主菜单", callback_data: "menu" }]);
   return { inline_keyboard: rows };
 }
 
@@ -491,7 +491,7 @@ async function handleTelegramWebhook(request, env) {
         try {
           const statusText = await getAccountStatusText([selected], env);
           await answerTelegramCallback(env, callback.id, "状态已查询");
-          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env));
+          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env), "HTML");
         } catch {
           await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 读取权限", true);
         }
@@ -501,7 +501,7 @@ async function handleTelegramWebhook(request, env) {
         try {
           const statusText = await getAccountStatusText([selected], env);
           await answerTelegramCallback(env, callback.id, "实例信息");
-          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env));
+          await replyToCallbackMessage(env, callback, statusText, instanceActionKeyboard(selected, env), "HTML");
         } catch {
           await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 权限", true);
         }
@@ -552,7 +552,7 @@ async function handleTelegramWebhook(request, env) {
         const accounts = parseAccounts(env.ALIYUN_ACCOUNTS);
         const page = verb === "page" && /^\d+$/.test(token) ? Number(token) : 0;
         await answerTelegramCallback(env, callback.id, "实例菜单");
-        await replyToCallbackMessage(env, callback, "🏠 阿里云 ECS 管理菜单\\n选择实例查看实时状态，或打开定时任务。", mainMenuKeyboard(accounts, page));
+        await replyToCallbackMessage(env, callback, "🏠 阿里云 ECS 管理菜单\n选择实例查看实时状态，或打开定时任务。", mainMenuKeyboard(accounts, page));
       } catch {
         await answerTelegramCallback(env, callback.id, "监控配置尚未就绪", true);
       }
@@ -609,7 +609,7 @@ async function handleTelegramWebhook(request, env) {
     if (verb === "command") {
       if (token === "help") {
         await answerTelegramCallback(env, callback.id, "帮助");
-        await sendTelegramToChat(env, chatId, "命令：/list、/status [实例名或ID]、/start_instance <实例>、/stop <实例>、/reboot <实例>、/timers、/timer_start <实例> <HH:MM>、/timer_stop <实例> <HH:MM>、/timer_delete <实例> <start|stop> <HH:MM>。所有操作需确认；时间为北京时间。\\nECS 控制还需要管理员身份、账号授权及 ECS 写权限。");
+        await sendTelegramToChat(env, chatId, "命令：/list、/status [实例名或ID]、/start_instance <实例>、/stop <实例>、/reboot <实例>、/timers、/timer_start <实例> <HH:MM>、/timer_stop <实例> <HH:MM>、/timer_delete <实例> <start|stop> <HH:MM>。所有操作需确认；时间为北京时间。\nECS 控制还需要管理员身份、账号授权及 ECS 写权限。");
         return new Response("ok");
       }
       if (token === "timers") {
@@ -632,7 +632,7 @@ async function handleTelegramWebhook(request, env) {
         }
         const status = await getAccountStatusText([selected], env);
         await answerTelegramCallback(env, callback.id, "状态已刷新");
-        await replyToCallbackMessage(env, callback, status, instanceActionKeyboard(selected, env));
+        await replyToCallbackMessage(env, callback, status, instanceActionKeyboard(selected, env), "HTML");
       } catch (error) {
         console.error("Telegram menu status failed:", error instanceof Error ? error.message : "unknown error");
         await answerTelegramCallback(env, callback.id, "查询失败，请检查 RAM 读取权限", true);
@@ -677,9 +677,10 @@ async function handleTelegramWebhook(request, env) {
   const command = parts[0].split("@", 1)[0].toLowerCase();
   let reply;
   let replyMarkup;
+  let replyParseMode;
 
   if (command === "/start" || command === "/help" || command === "/menu") {
-    reply = "阿里云监控机器人在线。选择实例菜单查看状态或操作；开关机需二次确认。也可使用：/list、/status [实例名或ID]、/start_instance <实例名或ID>、/stop <实例名或ID>、/reboot <实例名或ID>、/timers。";
+    reply = "🖥 阿里云 ECS 控制台\n选择下方实例按钮即可查看状态、流量、规格和可用操作。\n也可直接发送 /status 查看实例选择器。危险操作会要求二次确认。";
     try {
       replyMarkup = mainMenuKeyboard(parseAccounts(env.ALIYUN_ACCOUNTS));
     } catch {
@@ -695,14 +696,15 @@ async function handleTelegramWebhook(request, env) {
         const selected = command === "/status" && requested
           ? accounts.filter((account) => account.instanceId === requested || account.name === requested)
           : accounts;
-        if (command === "/status" && !requested) {
-          reply = "📋 选择要查询的 ECS 实例：";
+        if (command === "/list" || (command === "/status" && !requested)) {
+          reply = command === "/list" ? "📋 监控实例 · 选择查看详情：" : "📋 选择要查询的 ECS 实例：";
           replyMarkup = instancePickerKeyboard(accounts, "status");
         } else if (command === "/status" && !selected.length) {
           reply = "未找到实例。发 /status 查看全部实例，或使用 /status <实例名或ID> 查询单台。";
         } else {
           reply = await getAccountStatusText(selected, env);
-          replyMarkup = command === "/status" && selected.length === 1
+          replyParseMode = "HTML";
+          replyMarkup = selected.length === 1
             ? instanceActionKeyboard(selected[0], env)
             : { inline_keyboard: [[{ text: "🏠 打开实例菜单", callback_data: "menu" }]] };
         }
@@ -730,7 +732,7 @@ async function handleTelegramWebhook(request, env) {
   }
 
   try {
-    await sendTelegramToChat(env, chatId, reply, replyMarkup);
+    await sendTelegramToChat(env, chatId, reply, replyMarkup, replyParseMode);
     return new Response("ok");
   } catch (error) {
     console.error("Telegram webhook reply failed:", error instanceof Error ? error.message : "unknown error");

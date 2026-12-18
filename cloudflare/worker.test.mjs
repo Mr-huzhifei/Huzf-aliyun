@@ -224,7 +224,7 @@ test("Telegram webhook validates its secret and replies to start commands", asyn
     assert.equal(response.status, 200);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].body.chat_id, "555");
-    assert.match(sent[0].body.text, /开关机需二次确认/);
+    assert.match(sent[0].body.text, /危险操作会要求二次确认/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -280,11 +280,11 @@ test("/start sends instance buttons and menu callback returns main menu", async 
   });
   try {
     await worker.fetch(request({ message: { chat: { id: 1001 }, from: { id: 1001 }, text: "/start" } }), env);
-    assert.match(sent[0].text, /选择实例菜单查看状态或操作/);
+    assert.match(sent[0].text, /阿里云 ECS 控制台/);
     assert.equal(sent[0].reply_markup.inline_keyboard[0][0].callback_data, `info:${account.instanceId}`);
     await worker.fetch(request({ callback_query: { id: "menu-callback", from: { id: 1001 }, data: "menu", message: { chat: { id: 1001 } } } }), env);
     assert.equal(callbackAnswers.length, 1);
-    assert.match(sent[1].text, /选择实例查看实时状态/);
+    assert.match(sent[1].text, /管理菜单/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -315,16 +315,21 @@ test("Telegram list command is restricted to admins and returns live instance in
     assert.equal((await worker.fetch(createRequest(2002), env)).status, 200);
     assert.match(sent[0].text, /无权限/);
     assert.equal((await worker.fetch(createRequest(1001), env)).status, 200);
-    assert.match(sent[1].text, /test-instance/);
+    assert.match(sent[1].text, /监控实例.*选择查看详情/);
+    assert.equal(sent[1].reply_markup.inline_keyboard[0][0].callback_data, "select:status:i-test123");
 
-    assert.equal((await worker.fetch(createRequest(1001, "/status"), env)).status, 200);
-    assert.match(sent[2].text, /选择要查询/);
+    assert.equal((await worker.fetch(createRequest(1001), env)).status, 200);
+    assert.match(sent[2].text, /监控实例.*选择查看详情/);
     assert.equal(sent[2].reply_markup.inline_keyboard[0][0].callback_data, "select:status:i-test123");
 
+    assert.equal((await worker.fetch(createRequest(1001, "/status"), env)).status, 200);
+    assert.match(sent[3].text, /选择要查询/);
+    assert.equal(sent[3].reply_markup.inline_keyboard[0][0].callback_data, "select:status:i-test123");
+
     assert.equal((await worker.fetch(createRequest(1001, "/status i-test123"), env)).status, 200);
-    assert.match(sent[3].text, /203\.0\.113\.9/);
-    assert.match(sent[3].text, /2C4G/);
-    assert.match(sent[3].text, /🟩🟩/);
+    assert.match(sent[4].text, /203\.0\.113\.9/);
+    assert.match(sent[4].text, /2C4G/);
+    assert.match(sent[4].text, /🟩🟩/);
   } finally {
     globalThis.fetch = originalFetch;
   }
