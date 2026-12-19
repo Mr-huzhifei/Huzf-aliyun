@@ -200,25 +200,50 @@ async function changeInstanceState(account, action) {
   });
 }
 
+function numberField(value) {
+  const amount = typeof value === "number"
+    ? value
+    : Number(String(value ?? "0").replace(/,/g, ""));
+  return Number.isFinite(amount) ? amount : 0;
+}
+
 export function billingRows(data) {
   const raw = data?.Data?.Items;
   const rows = Array.isArray(raw) ? raw : raw?.Item;
   if (!Array.isArray(rows)) throw new Error("BSS billing response has no Items array");
   let total = 0;
+  let gross = 0;
+  let coupons = 0;
+  let cashCoupons = 0;
+  let prepaid = 0;
   let currency = "";
   for (const row of rows) {
-    const amount = typeof row?.PretaxAmount === "number"
-      ? row.PretaxAmount
-      : Number(String(row?.PretaxAmount ?? "0").replace(/,/g, ""));
-    if (!Number.isFinite(amount)) throw new Error("BSS billing response contains an invalid amount");
+    const amount = numberField(row?.PretaxAmount);
     total += amount;
+    gross += numberField(row?.PretaxGrossAmount);
+    coupons += numberField(row?.DeductedByCoupons);
+    cashCoupons += numberField(row?.DeductedByCashCoupons);
+    prepaid += numberField(row?.DeductedByPrepaidCard);
     if (!currency && row?.Currency) currency = String(row.Currency);
   }
-  return { total, currency, count: rows.length };
+  return {
+    total,
+    gross,
+    coupons,
+    cashCoupons,
+    prepaid,
+    couponTotal: coupons + cashCoupons + prepaid,
+    currency,
+    count: rows.length,
+  };
 }
 
 async function queryBillRows(account, billingCycle, extraParameters) {
   let total = 0;
+  let gross = 0;
+  let coupons = 0;
+  let cashCoupons = 0;
+  let prepaid = 0;
   let currency = "";
   let fetched = 0;
   let totalCount = 0;
@@ -238,13 +263,17 @@ async function queryBillRows(account, billingCycle, extraParameters) {
     });
     const parsed = billingRows(data);
     total += parsed.total;
+    gross += parsed.gross;
+    coupons += parsed.coupons;
+    cashCoupons += parsed.cashCoupons;
+    prepaid += parsed.prepaid;
     currency ||= parsed.currency;
     fetched += parsed.count;
     totalCount = Number(data?.Data?.TotalCount ?? fetched);
     if (parsed.count < 50 || fetched >= totalCount) break;
     if (page === MAX_BILL_PAGES) throw new Error("BSS bill rows exceed page limit");
   }
-  return { total, currency };
+  return { total, gross, coupons, cashCoupons, prepaid, couponTotal: coupons + cashCoupons + prepaid, currency };
 }
 
 async function queryAccountBills(account, now = new Date()) {
@@ -381,11 +410,16 @@ export function formatInstanceStatus(account, instanceInfo, trafficGb, env, bill
     `${autoStart ? "🟢 自动开机" : "⚪ 自动开机"}`,
     `${manualControls ? "🟢 手动控制" : "⚪ 手动控制"}`,
   ].join("   ");
+  const daily = bills?.daily;
+  const monthly = bills?.monthly;
   const billingLines = bills
     ? [
         `├──────────────────`,
-        `│ 💰 <b>今日费用</b>  <b>${escapeHtml(moneyText(bills.daily))}</b>`,
-        `│ 📆 <b>本月累计费用</b>  <b>${escapeHtml(moneyText(bills.monthly))}</b>`,
+        `│ 💰 <b>今日实付</b>  <b>${escapeHtml(moneyText(daily))}</b>`,
+        `│ 🎟️ 今日原始金额  ${escapeHtml(daily ? moneyText({ ...daily, total: daily.gross }) : "查询失败")}`,
+        `│ 🎟️ 今日代金券抵扣  <b>${escapeHtml(daily ? moneyText({ ...daily, total: daily.couponTotal }) : "查询失败")}</b>`,
+        `│ 📆 <b>本月累计实付</b>  <b>${escapeHtml(moneyText(monthly))}</b>`,
+        `│ 🎟️ 本月代金券抵扣  <b>${escapeHtml(monthly ? moneyText({ ...monthly, total: monthly.couponTotal }) : "查询失败")}</b>`,
         `│ 💳 可用余额  <b>${escapeHtml(moneyText(bills.balance))}</b>`,
       ]
     : [];
@@ -988,6 +1022,8 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
     console.error("Scheduled billing query failed:", error instanceof Error ? error.message : "unknown error");
     return undefined;
   });
+  const daily = bills?.daily;
+  const monthly = bills?.monthly;
   const report = [
     "📊 <b>ECS 每 5 分钟运行报告</b>",
     "━━━━━━━━━━━━━━",
@@ -998,8 +1034,11 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
     `📈 CDT 本月流量（该 AK 汇总）`,
     `<code>${trafficMeter(trafficGb, limit)}</code> <b>${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB</b> · ${usagePercent.toFixed(1)}%`,
     "━━━━━━━━━━━━━━",
-    `💰 今日费用  <b>${escapeTelegramHtml(moneyText(bills?.daily))}</b>`,
-    `📆 本月累计费用  <b>${escapeTelegramHtml(moneyText(bills?.monthly))}</b>`,
+    `💰 今日实付  <b>${escapeTelegramHtml(moneyText(daily))}</b>`,
+    `🎟️ 今日原始金额  ${escapeTelegramHtml(daily ? moneyText({ ...daily, total: daily.gross }) : "查询失败")}`,
+    `🎟️ 今日代金券抵扣  <b>${escapeTelegramHtml(daily ? moneyText({ ...daily, total: daily.couponTotal }) : "查询失败")}</b>`,
+    `📆 本月累计实付  <b>${escapeTelegramHtml(moneyText(monthly))}</b>`,
+    `🎟️ 本月代金券抵扣  <b>${escapeTelegramHtml(monthly ? moneyText({ ...monthly, total: monthly.couponTotal }) : "查询失败")}</b>`,
     `💳 账户余额  <b>${escapeTelegramHtml(moneyText(bills?.balance))}</b>`,
     "━━━━━━━━━━━━━━",
     `✅ 本轮结果: <b>${escapeTelegramHtml(thresholdNotice || "正常")}</b>`,

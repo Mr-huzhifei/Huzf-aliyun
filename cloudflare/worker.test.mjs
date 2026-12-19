@@ -22,7 +22,14 @@ const account = {
 
 function mockBssResponse(action) {
   if (action === "QueryBill") {
-    return Response.json({ Success: true, Code: "Success", Data: { TotalCount: 1, Items: { Item: [{ PretaxAmount: "1.23", Currency: "CNY" }] } } });
+    return Response.json({
+      Success: true,
+      Code: "Success",
+      Data: {
+        TotalCount: 1,
+        Items: { Item: [{ PretaxAmount: "1.23", PretaxGrossAmount: "2.50", DeductedByCoupons: "0.80", DeductedByCashCoupons: "0.10", DeductedByPrepaidCard: "0.37", Currency: "CNY" }] },
+      },
+    });
   }
   if (action === "QueryAccountBalance") {
     return Response.json({ Success: true, Code: "Success", Data: { AvailableAmount: "12.34", Currency: "CNY" } });
@@ -165,8 +172,10 @@ test("Coordinator sends a five-minute information report while keeping actions i
     assert.match(statusReport.text, /运行中/);
     assert.match(statusReport.text, /11\.00 \/ 10\.00 GB/);
     assert.match(statusReport.text, /自动动作关闭/);
-    assert.match(statusReport.text, /今日费用.*¥1\.23/);
-    assert.match(statusReport.text, /本月累计费用.*¥1\.23/);
+    assert.match(statusReport.text, /今日实付.*¥1\.23/);
+    assert.match(statusReport.text, /本月累计实付.*¥1\.23/);
+    assert.match(statusReport.text, /今日原始金额.*¥2\.50/);
+    assert.match(statusReport.text, /代金券抵扣.*¥1\.27/);
     assert.match(statusReport.text, /账户余额.*¥12\.34/);
     assert.deepEqual(actions.sort(), ["DescribeInstances", "DescribeInstances", "ListCdtInternetTraffic", "QueryAccountBalance", "QueryBill", "QueryBill"]);
   } finally {
