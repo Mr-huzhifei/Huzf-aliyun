@@ -62,8 +62,10 @@ export async function signedRpc({ accessKeyId, accessKeySecret, action, version,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const body = await response.json().catch(() => null);
-  const responseCode = body?.Code || body?.code;
-  if (!response.ok || !body || (responseCode && responseCode !== "Success" && responseCode !== "success")) {
+  const isSuccessCode = (value) => ["success", "200"].includes(String(value || "").toLowerCase());
+  const responseCode = body?.Code || body?.code || body?.Data?.Code || body?.data?.Code;
+  const responseSuccess = body?.Success ?? body?.success ?? body?.Data?.Success ?? body?.data?.Success;
+  if (!response.ok || !body || responseSuccess === false || (responseCode && !isSuccessCode(responseCode))) {
     const code = responseCode || `HTTP_${response.status}`;
     const message = body?.Message || body?.message || "Aliyun API request failed";
     throw new Error(`${action} failed (${code}): ${message}`);
@@ -280,27 +282,28 @@ async function queryAccountBills(account, now = new Date()) {
   const bucket = new Date(now.getTime() + BEIJING_OFFSET_HOURS * 60 * 60 * 1000);
   const billingCycle = bucket.toISOString().slice(0, 7);
   const billingDate = bucket.toISOString().slice(0, 10);
-  const [monthly, daily] = await Promise.all([
+  const [monthlyResult, dailyResult, balanceResult] = await Promise.allSettled([
     queryBillRows(account, billingCycle, { Granularity: "MONTHLY" }),
     queryBillRows(account, billingCycle, { Granularity: "DAILY", BillingDate: billingDate }),
+    signedRpc({
+      accessKeyId: account.accessKeyId,
+      accessKeySecret: account.accessKeySecret,
+      action: "QueryAccountBalance",
+      version: BSS_VERSION,
+      endpoint: BSS_ENDPOINT,
+    }),
   ]);
-  const balanceData = await signedRpc({
-    accessKeyId: account.accessKeyId,
-    accessKeySecret: account.accessKeySecret,
-    action: "QueryAccountBalance",
-    version: BSS_VERSION,
-    endpoint: BSS_ENDPOINT,
-  });
-  const info = balanceData?.Data || {};
-  const rawBalance = info.AvailableAmount;
-  const balance = rawBalance === undefined || rawBalance === null ? null : Number(String(rawBalance).replace(/,/g, ""));
-  return {
-    cycle: billingCycle,
-    date: billingDate,
-    monthly,
-    daily,
-    balance: Number.isFinite(balance) ? { amount: balance, currency: info.Currency || monthly.currency || daily.currency } : undefined,
-  };
+  const monthly = monthlyResult.status === "fulfilled" ? monthlyResult.value : undefined;
+  const daily = dailyResult.status === "fulfilled" ? dailyResult.value : undefined;
+  let balance;
+  if (balanceResult.status === "fulfilled") {
+    const info = balanceResult.value?.Data || {};
+    const rawBalance = info.AvailableAmount;
+    const amount = rawBalance === undefined || rawBalance === null ? null : Number(String(rawBalance).replace(/,/g, ""));
+    if (Number.isFinite(amount)) balance = { amount, currency: info.Currency || monthly?.currency || daily?.currency || "CNY" };
+  }
+  if (!monthly && !daily && !balance) throw new Error("All billing queries failed");
+  return { cycle: billingCycle, date: billingDate, monthly, daily, balance };
 }
 
 async function sendTelegramToChat(env, chatId, text, replyMarkup = undefined, parseMode = undefined) {

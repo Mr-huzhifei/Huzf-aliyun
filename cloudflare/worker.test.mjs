@@ -32,7 +32,7 @@ function mockBssResponse(action) {
     });
   }
   if (action === "QueryAccountBalance") {
-    return Response.json({ Success: true, Code: "Success", Data: { AvailableAmount: "12.34", Currency: "CNY" } });
+    return Response.json({ Success: true, Code: "200", Message: "success", Data: { AvailableAmount: "12.34", Currency: "CNY" } });
   }
   return null;
 }
