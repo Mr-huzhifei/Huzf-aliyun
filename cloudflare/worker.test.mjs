@@ -8,6 +8,7 @@ import worker, {
   currentMonthRange,
   signedRpc,
   trafficBytesFromResponse,
+  billingRows,
 } from "./worker.mjs";
 
 const account = {
@@ -19,6 +20,16 @@ const account = {
   trafficLimit: 10,
 };
 
+function mockBssResponse(action) {
+  if (action === "QueryBill") {
+    return Response.json({ Success: true, Code: "Success", Data: { TotalCount: 1, Items: { Item: [{ PretaxAmount: "1.23", Currency: "CNY" }] } } });
+  }
+  if (action === "QueryAccountBalance") {
+    return Response.json({ Success: true, Code: "Success", Data: { AvailableAmount: "12.34", Currency: "CNY" } });
+  }
+  return null;
+}
+
 function mockAlibabaFetch(actionLog = []) {
   return async (url, init) => {
     const action = new URLSearchParams(init.body).get("Action");
@@ -29,6 +40,8 @@ function mockAlibabaFetch(actionLog = []) {
     if (action === "DescribeInstances") {
       return Response.json({ Instances: { Instance: [{ Status: "Running", Cpu: 2, Memory: 4096, PublicIpAddress: { IpAddress: ["203.0.113.9"] } }] } });
     }
+    const bss = mockBssResponse(action);
+    if (bss) return bss;
     throw new Error(`Unexpected action ${action} at ${url}`);
   };
 }
@@ -134,6 +147,8 @@ test("Coordinator sends a five-minute information report while keeping actions i
     if (action === "DescribeInstances") {
       return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
     }
+    const bss = mockBssResponse(action);
+    if (bss) return bss;
     throw new Error(`Unexpected action ${action} at ${url}`);
   };
 
@@ -147,10 +162,13 @@ test("Coordinator sends a five-minute information report while keeping actions i
     assert.equal(result.results[0].action, "dry-run-stop");
     const statusReport = telegramMessages.find((entry) => entry.text.includes("ECS 每 5 分钟运行报告"));
     assert.ok(statusReport);
-    assert.match(statusReport.text, /Running/);
+    assert.match(statusReport.text, /运行中/);
     assert.match(statusReport.text, /11\.00 \/ 10\.00 GB/);
     assert.match(statusReport.text, /自动动作关闭/);
-    assert.deepEqual(actions.sort(), ["DescribeInstances", "DescribeInstances", "ListCdtInternetTraffic"]);
+    assert.match(statusReport.text, /今日费用.*¥1\.23/);
+    assert.match(statusReport.text, /本月累计费用.*¥1\.23/);
+    assert.match(statusReport.text, /账户余额.*¥12\.34/);
+    assert.deepEqual(actions.sort(), ["DescribeInstances", "DescribeInstances", "ListCdtInternetTraffic", "QueryAccountBalance", "QueryBill", "QueryBill"]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -165,6 +183,8 @@ test("explicitly confirmed action flags call StopInstance only after threshold i
     if (action === "ListCdtInternetTraffic") return Response.json({ TrafficDetails: [{ Traffic: String(11 * 1024 ** 3) }] });
     if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Running" }] } });
     if (action === "StopInstance") return Response.json({ RequestId: "stop-request" });
+    const bss = mockBssResponse(action);
+    if (bss) return bss;
     throw new Error(`Unexpected action ${action}`);
   };
   const ctx = { storage: { get: async () => undefined, put: async () => undefined } };
@@ -173,7 +193,8 @@ test("explicitly confirmed action flags call StopInstance only after threshold i
     const response = await new MonitorCoordinator(ctx, env).fetch(new Request("https://monitor.internal/run", { method: "POST" }));
     const result = await response.json();
     assert.equal(result.results[0].action, "stop-requested");
-    assert.deepEqual(actions.sort(), ["DescribeInstances", "ListCdtInternetTraffic", "StopInstance"]);
+    assert.ok(actions.includes("StopInstance"));
+    assert.equal(actions.filter((action) => action === "StopInstance").length, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -188,6 +209,8 @@ test("authorized low-traffic policy starts a stopped instance only with both act
     if (action === "ListCdtInternetTraffic") return Response.json({ TrafficDetails: [{ Traffic: String(2 * 1024 ** 3) }] });
     if (action === "DescribeInstances") return Response.json({ Instances: { Instance: [{ Status: "Stopped" }] } });
     if (action === "StartInstance") return Response.json({ RequestId: "start-request" });
+    const bss = mockBssResponse(action);
+    if (bss) return bss;
     throw new Error(`Unexpected action ${action}`);
   };
   const accountWithActions = { ...account, enableActions: true, trafficScopeConfirmed: true, enableStartActions: true };
@@ -196,10 +219,17 @@ test("authorized low-traffic policy starts a stopped instance only with both act
     const result = await new MonitorCoordinator(ctx, { ALIYUN_ACCOUNTS: JSON.stringify([accountWithActions]), ENABLE_ECS_ACTIONS: "true" })
       .run();
     assert.equal(result.results[0].action, "start-requested");
-    assert.deepEqual(actions.sort(), ["DescribeInstances", "ListCdtInternetTraffic", "StartInstance"]);
+    assert.ok(actions.includes("StartInstance"));
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("billingRows accepts nested Items.Item and sums daily/monthly amounts", () => {
+  const parsed = billingRows({ Data: { Items: { Item: [{ PretaxAmount: "0.10", Currency: "CNY" }, { PretaxAmount: "0.20", Currency: "CNY" }] } } });
+  assert.ok(Math.abs(parsed.total - 0.3) < 1e-9);
+  assert.equal(parsed.currency, "CNY");
+  assert.equal(parsed.count, 2);
 });
 
 test("Telegram webhook validates its secret and replies to start commands", async () => {

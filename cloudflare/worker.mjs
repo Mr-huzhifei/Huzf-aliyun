@@ -1,6 +1,9 @@
 const CDT_ENDPOINT = "https://cdt.aliyuncs.com/";
 const CDT_REGION = "cn-hangzhou";
 const ECS_VERSION = "2014-05-26";
+const BSS_VERSION = "2017-12-14";
+const BSS_ENDPOINT = "https://business.aliyuncs.com/";
+const MAX_BILL_PAGES = 20;
 const DEFAULT_ALERT_COOLDOWN_SECONDS = 3600;
 const OVERLIMIT_ALERT_COOLDOWN_SECONDS = 86400;
 const STOP_REQUEST_COOLDOWN_SECONDS = 900;
@@ -59,8 +62,9 @@ export async function signedRpc({ accessKeyId, accessKeySecret, action, version,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const body = await response.json().catch(() => null);
-  if (!response.ok || !body || body.Code || body.code) {
-    const code = body?.Code || body?.code || `HTTP_${response.status}`;
+  const responseCode = body?.Code || body?.code;
+  if (!response.ok || !body || (responseCode && responseCode !== "Success" && responseCode !== "success")) {
+    const code = responseCode || `HTTP_${response.status}`;
     const message = body?.Message || body?.message || "Aliyun API request failed";
     throw new Error(`${action} failed (${code}): ${message}`);
   }
@@ -196,6 +200,80 @@ async function changeInstanceState(account, action) {
   });
 }
 
+export function billingRows(data) {
+  const raw = data?.Data?.Items;
+  const rows = Array.isArray(raw) ? raw : raw?.Item;
+  if (!Array.isArray(rows)) throw new Error("BSS billing response has no Items array");
+  let total = 0;
+  let currency = "";
+  for (const row of rows) {
+    const amount = typeof row?.PretaxAmount === "number"
+      ? row.PretaxAmount
+      : Number(String(row?.PretaxAmount ?? "0").replace(/,/g, ""));
+    if (!Number.isFinite(amount)) throw new Error("BSS billing response contains an invalid amount");
+    total += amount;
+    if (!currency && row?.Currency) currency = String(row.Currency);
+  }
+  return { total, currency, count: rows.length };
+}
+
+async function queryBillRows(account, billingCycle, extraParameters) {
+  let total = 0;
+  let currency = "";
+  let fetched = 0;
+  let totalCount = 0;
+  for (let page = 1; page <= MAX_BILL_PAGES; page += 1) {
+    const data = await signedRpc({
+      accessKeyId: account.accessKeyId,
+      accessKeySecret: account.accessKeySecret,
+      action: "QueryBill",
+      version: BSS_VERSION,
+      endpoint: BSS_ENDPOINT,
+      parameters: {
+        BillingCycle: billingCycle,
+        ...extraParameters,
+        PageNum: page,
+        PageSize: 50,
+      },
+    });
+    const parsed = billingRows(data);
+    total += parsed.total;
+    currency ||= parsed.currency;
+    fetched += parsed.count;
+    totalCount = Number(data?.Data?.TotalCount ?? fetched);
+    if (parsed.count < 50 || fetched >= totalCount) break;
+    if (page === MAX_BILL_PAGES) throw new Error("BSS bill rows exceed page limit");
+  }
+  return { total, currency };
+}
+
+async function queryAccountBills(account, now = new Date()) {
+  const bucket = new Date(now.getTime() + BEIJING_OFFSET_HOURS * 60 * 60 * 1000);
+  const billingCycle = bucket.toISOString().slice(0, 7);
+  const billingDate = bucket.toISOString().slice(0, 10);
+  const [monthly, daily] = await Promise.all([
+    queryBillRows(account, billingCycle, { Granularity: "MONTHLY" }),
+    queryBillRows(account, billingCycle, { Granularity: "DAILY", BillingDate: billingDate }),
+  ]);
+  const balanceData = await signedRpc({
+    accessKeyId: account.accessKeyId,
+    accessKeySecret: account.accessKeySecret,
+    action: "QueryAccountBalance",
+    version: BSS_VERSION,
+    endpoint: BSS_ENDPOINT,
+  });
+  const info = balanceData?.Data || {};
+  const rawBalance = info.AvailableAmount;
+  const balance = rawBalance === undefined || rawBalance === null ? null : Number(String(rawBalance).replace(/,/g, ""));
+  return {
+    cycle: billingCycle,
+    date: billingDate,
+    monthly,
+    daily,
+    balance: Number.isFinite(balance) ? { amount: balance, currency: info.Currency || monthly.currency || daily.currency } : undefined,
+  };
+}
+
 async function sendTelegramToChat(env, chatId, text, replyMarkup = undefined, parseMode = undefined) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
   const body = { chat_id: chatId, text };
@@ -258,8 +336,26 @@ function telegramAdmins(env) {
   }
 }
 
+function escapeTelegramHtml(value) {
+  return String(value).replace(/[&<>]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[character]);
+}
+
+function currencySign(code) {
+  return ({ CNY: "¥", USD: "$" })[code] || code || "¥";
+}
+
+function moneyText(value, fallbackCurrency = "CNY") {
+  if (!value) return "查询失败";
+  const amount = value.total ?? value.amount ?? 0;
+  return `${currencySign(value.currency || fallbackCurrency)}${Number(amount).toFixed(2)}`;
+}
+
 function statusBadge(status) {
   return ({ Running: "🟢", Stopped: "⚫", Starting: "🟡", Stopping: "🟠" })[status] || "⚪";
+}
+
+function statusLabel(status) {
+  return ({ Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中" })[status] || status;
 }
 
 function trafficMeter(trafficGb, limitGb, segments = 8) {
@@ -269,8 +365,8 @@ function trafficMeter(trafficGb, limitGb, segments = 8) {
   return color.repeat(filled) + "⬜".repeat(segments - filled);
 }
 
-export function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
-  const escapeHtml = (value) => String(value).replace(/[&<>]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[character]);
+export function formatInstanceStatus(account, instanceInfo, trafficGb, env, bills = undefined) {
+  const escapeHtml = escapeTelegramHtml;
   const name = escapeHtml(account.name || account.instanceId);
   const limit = Number(account.trafficLimit);
   const percent = limit > 0 ? (trafficGb / limit) * 100 : 0;
@@ -278,13 +374,21 @@ export function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
   const autoStop = account.enableActions === true && account.trafficScopeConfirmed === true && env.ENABLE_ECS_ACTIONS === "true";
   const autoStart = autoStop && account.enableStartActions === true;
   const paused = account.paused || account.disabled;
-  const statusName = ({ Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中" })[instanceInfo.status] || escapeHtml(instanceInfo.status);
+  const statusName = statusLabel(instanceInfo.status) || escapeHtml(instanceInfo.status);
   const bar = trafficMeter(trafficGb, limit);
   const policy = [
     `${autoStop ? "🟢 自动关机" : "⚪ 自动关机"}`,
     `${autoStart ? "🟢 自动开机" : "⚪ 自动开机"}`,
     `${manualControls ? "🟢 手动控制" : "⚪ 手动控制"}`,
   ].join("   ");
+  const billingLines = bills
+    ? [
+        `├──────────────────`,
+        `│ 💰 <b>今日费用</b>  <b>${escapeHtml(moneyText(bills.daily))}</b>`,
+        `│ 📆 <b>本月累计费用</b>  <b>${escapeHtml(moneyText(bills.monthly))}</b>`,
+        `│ 💳 可用余额  <b>${escapeHtml(moneyText(bills.balance))}</b>`,
+      ]
+    : [];
   return [
     `╭ <b>🖥 ${name}</b>`,
     `│ ${statusBadge(instanceInfo.status)} <b>${statusName}</b>${paused ? " · ⏸ 已暂停" : ""}`,
@@ -293,6 +397,7 @@ export function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
     `│ 📊 <b>CDT 本月用量</b>（AccessKey 汇总）`,
     `│ <code>${bar}</code>  <b>${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB</b>`,
     `│ ${percent.toFixed(1)}% 已用`,
+    ...billingLines,
     `├──────────────────`,
     `│ ${policy}`,
     `╰ 🆔 <code>${escapeHtml(account.instanceId)}</code>`,
@@ -301,16 +406,19 @@ export function formatInstanceStatus(account, instanceInfo, trafficGb, env) {
 
 async function getAccountStatusText(selectedAccounts, env) {
   const trafficByKey = new Map();
+  const billsByKey = new Map();
   for (const account of selectedAccounts) {
     if (!trafficByKey.has(account.accessKeyId)) trafficByKey.set(account.accessKeyId, queryTraffic(account));
+    if (!billsByKey.has(account.accessKeyId)) billsByKey.set(account.accessKeyId, queryAccountBills(account));
   }
   const rows = await Promise.all(selectedAccounts.map(async (account) => {
-    const [instanceInfo, trafficGb] = await Promise.all([
+    const [instanceInfo, trafficGb, bills] = await Promise.all([
       queryInstanceInfo(account),
       trafficByKey.get(account.accessKeyId),
+      billsByKey.get(account.accessKeyId).catch(() => undefined),
     ]);
     if (!instanceInfo) throw new Error(`Instance not found: ${account.instanceId}`);
-    return formatInstanceStatus(account, instanceInfo, trafficGb, env);
+    return formatInstanceStatus(account, instanceInfo, trafficGb, env, bills);
   }));
   return rows.join("\n\n");
 }
@@ -874,19 +982,30 @@ async function runAccount(account, env, state, nowSeconds, trafficPromise) {
   }
 
   const usagePercent = limit > 0 ? (trafficGb / limit) * 100 : 0;
-  const actionMode = actionsEnabled ? "自动动作已启用" : "自动动作关闭";
-  const report = (
-    `📊 ECS 每 5 分钟运行报告\n`
-    + `实例: ${name}\n`
-    + `区域: ${account.region}\n`
-    + `状态: ${status}\n`
-    + `规格: ${instanceInfo.spec}\n`
-    + `公网 IP: ${instanceInfo.publicIp}\n`
-    + `CDT 本月流量（该 AK 汇总）: ${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB (${usagePercent.toFixed(1)}%)\n`
-    + `结果: ${thresholdNotice || "正常"}\n`
-    + `策略: ${actionMode}`
-  );
-  await sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, report).catch((error) => {
+  const actionMode = actionsEnabled ? "🟢 自动动作已启用" : "⚪ 自动动作关闭";
+  if (!env.TELEGRAM_CHAT_ID) return result;
+  const bills = await queryAccountBills(account).catch((error) => {
+    console.error("Scheduled billing query failed:", error instanceof Error ? error.message : "unknown error");
+    return undefined;
+  });
+  const report = [
+    "📊 <b>ECS 每 5 分钟运行报告</b>",
+    "━━━━━━━━━━━━━━",
+    `🖥 <b>${escapeTelegramHtml(name)}</b> · ${escapeTelegramHtml(account.region)}`,
+    `${statusBadge(status)} <b>${escapeTelegramHtml(statusLabel(status))}</b>  ·  🧩 ${escapeTelegramHtml(instanceInfo.spec)}`,
+    `🌐 <code>${escapeTelegramHtml(instanceInfo.publicIp)}</code>`,
+    "━━━━━━━━━━━━━━",
+    `📈 CDT 本月流量（该 AK 汇总）`,
+    `<code>${trafficMeter(trafficGb, limit)}</code> <b>${trafficGb.toFixed(2)} / ${limit.toFixed(2)} GB</b> · ${usagePercent.toFixed(1)}%`,
+    "━━━━━━━━━━━━━━",
+    `💰 今日费用  <b>${escapeTelegramHtml(moneyText(bills?.daily))}</b>`,
+    `📆 本月累计费用  <b>${escapeTelegramHtml(moneyText(bills?.monthly))}</b>`,
+    `💳 账户余额  <b>${escapeTelegramHtml(moneyText(bills?.balance))}</b>`,
+    "━━━━━━━━━━━━━━",
+    `✅ 本轮结果: <b>${escapeTelegramHtml(thresholdNotice || "正常")}</b>`,
+    `策略: ${actionMode}`,
+  ].join("\n");
+  await sendTelegramToChat(env, env.TELEGRAM_CHAT_ID, report, undefined, "HTML").catch((error) => {
     console.error("Scheduled status report failed:", error instanceof Error ? error.message : "unknown error");
   });
   return result;
